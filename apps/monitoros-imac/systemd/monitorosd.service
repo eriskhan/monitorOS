@@ -13,6 +13,8 @@ User=root
 Group=root
 Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=-/etc/monitoros/audio.env
+# Optional speaker/headphone sink selection; never overwritten by install-imac.
+EnvironmentFile=-/etc/monitoros/audio-output.env
 ExecStart=/usr/bin/monitorosd --video-worker /usr/lib/monitoros/imac5k-stream
 # Also recover a clean unexpected exit (e.g. an external SIGTERM).
 # An explicit systemctl stop still suppresses restart.

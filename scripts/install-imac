@@ -145,6 +145,24 @@ sudo loginctl enable-linger "$USER"
 sudo install -d -m755 /etc/monitoros
 printf 'XDG_RUNTIME_DIR=/run/user/%s\nPIPEWIRE_REMOTE=pipewire-0\n' "$(id -u)" |
     sudo tee /etc/monitoros/audio.env >/dev/null
+# Sink selection is user-owned: create the template once, never overwrite it.
+if ! sudo test -e /etc/monitoros/audio-output.env; then
+    sudo tee /etc/monitoros/audio-output.env >/dev/null <<'AUDIO_OUTPUT'
+# monitorOS audio output (read by monitorosd.service at start).
+# Leave everything empty to play to the PipeWire default sink. WirePlumber then
+# switches between the Speaker and Headphones routes on jack detection, and
+# Mac volume/mute follow the active route.
+#
+# Pin a sink by PipeWire node.name (list them with: wpctl status -n):
+MONITOROS_AUDIO_SINK=
+# Only if the headphone jack appears as a SEPARATE sink: its node.name.
+# monitorosd then reads the ALSA "Headphone Jack" control on this card and
+# uses this sink while headphones are plugged in.
+MONITOROS_HEADPHONE_SINK=
+MONITOROS_HEADPHONE_JACK_CARD=0
+# Apply changes with: sudo systemctl restart monitorosd.service
+AUDIO_OUTPUT
+fi
 
 # The exact kernel headers matter for both the 5K amdgpu build and CS8409 DKMS.
 # Current Omarchy ships linux-omarchy-headers and even has a migration repairing
