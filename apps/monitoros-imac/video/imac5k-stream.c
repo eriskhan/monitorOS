@@ -1001,6 +1001,114 @@ static void *receiver_thread_main(void *data)
     return NULL;
 }
 
+/* Whole-token match in a space separated EGL/GL extension string. */
+static bool extension_list_contains(const char *list, const char *name)
+{
+    if (list == NULL || name == NULL || name[0] == '\0') {
+        return false;
+    }
+    const size_t length = strlen(name);
+    for (const char *at = strstr(list, name); at != NULL;
+         at = strstr(at + 1, name)) {
+        const bool starts = at == list || at[-1] == ' ';
+        const bool ends = at[length] == '\0' || at[length] == ' ';
+        if (starts && ends) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void damage_set_from_slot(const struct frame_slot *slot,
+                                 struct damage_set *damage)
+{
+    damage->full = slot->header.rect_count == 0u;
+    damage->rect_count = damage->full ? 0u : slot->header.rect_count;
+    if (damage->rect_count > 0u) {
+        memcpy(damage->rects, slot->rects,
+               (size_t)damage->rect_count * sizeof(damage->rects[0]));
+    }
+}
+
+/* Records what this swap changed, newest last, for later buffer-age repair. */
+static void damage_history_push(struct renderer *renderer,
+                                const struct damage_set *damage)
+{
+    renderer->damage_history[renderer->damage_history_next] = *damage;
+    renderer->damage_history_next =
+        (renderer->damage_history_next + 1u) % DAMAGE_HISTORY_SLOTS;
+    if (renderer->damage_history_count < DAMAGE_HISTORY_SLOTS) {
+        renderer->damage_history_count += 1u;
+    }
+}
+
+/*
+ * EGL_EXT_buffer_age: a back buffer of age N still shows the frame from N
+ * swaps ago, so it needs this frame's damage plus the N-1 previous damages.
+ * Returns false (redraw everything) whenever that cannot be proven.
+ */
+static bool build_partial_redraw_rects(const struct renderer *renderer,
+                                       const struct damage_set *current,
+                                       EGLint buffer_age,
+                                       struct frame_rect *out,
+                                       size_t capacity,
+                                       size_t *out_count)
+{
+    *out_count = 0u;
+    if (buffer_age <= 0 || current->full ||
+        (size_t)(buffer_age - 1) > renderer->damage_history_count) {
+        return false;
+    }
+
+    const struct damage_set *sets[DAMAGE_HISTORY_SLOTS + 1u];
+    size_t set_count = 0u;
+    sets[set_count++] = current;
+    for (size_t back = 1u; back < (size_t)buffer_age; ++back) {
+        const size_t index =
+            (renderer->damage_history_next + DAMAGE_HISTORY_SLOTS - back) %
+            DAMAGE_HISTORY_SLOTS;
+        sets[set_count++] = &renderer->damage_history[index];
+    }
+
+    for (size_t i = 0u; i < set_count; ++i) {
+        if (sets[i]->full ||
+            *out_count + sets[i]->rect_count > capacity) {
+            *out_count = 0u;
+            return false;
+        }
+        memcpy(out + *out_count, sets[i]->rects,
+               (size_t)sets[i]->rect_count * sizeof(out[0]));
+        *out_count += sets[i]->rect_count;
+    }
+    return *out_count > 0u;
+}
+
+/*
+ * Frame rects are top-down; GL scissor is bottom-up (the quad maps texture
+ * row 0 to the top). Grow by a small margin so linear filtering next to a
+ * changed rect is repainted too, then clamp to the panel.
+ */
+#define SCISSOR_MARGIN 2u
+static void frame_rect_to_gl_scissor(const struct frame_rect *rect,
+                                     GLint *x, GLint *y,
+                                     GLsizei *width, GLsizei *height)
+{
+    const uint32_t left = rect->x > SCISSOR_MARGIN ? rect->x - SCISSOR_MARGIN : 0u;
+    const uint32_t top = rect->y > SCISSOR_MARGIN ? rect->y - SCISSOR_MARGIN : 0u;
+    uint32_t right = rect->x + rect->width + SCISSOR_MARGIN;
+    uint32_t bottom = rect->y + rect->height + SCISSOR_MARGIN;
+    if (right > MONITOROS_WIDTH) {
+        right = MONITOROS_WIDTH;
+    }
+    if (bottom > MONITOROS_HEIGHT) {
+        bottom = MONITOROS_HEIGHT;
+    }
+    *x = (GLint)left;
+    *y = (GLint)(MONITOROS_HEIGHT - bottom);
+    *width = (GLsizei)(right - left);
+    *height = (GLsizei)(bottom - top);
+}
+
 static GLuint compile_shader(GLenum type, const char *source)
 {
     const GLuint shader = glCreateShader(type);
@@ -1861,6 +1969,68 @@ static int self_test(void)
         split_bind_target("[::]5202", host, sizeof(host),
                           service, sizeof(service)) == 0) {
         fputs("self-test failed: bind target parsing\n", stderr);
+        return 1;
+    }
+
+    if (!extension_list_contains("EGL_KHR_a EGL_EXT_buffer_age", "EGL_EXT_buffer_age") ||
+        extension_list_contains("EGL_EXT_buffer_age_x", "EGL_EXT_buffer_age") ||
+        extension_list_contains(NULL, "EGL_EXT_buffer_age")) {
+        fputs("self-test failed: extension matching\n", stderr);
+        return 1;
+    }
+
+    static struct renderer renderer;
+    static struct damage_set damage;
+    struct frame_rect redraw[REDRAW_MAX_RECTS];
+    size_t redraw_count = 0u;
+    damage.full = false;
+    damage.rect_count = 1u;
+    damage.rects[0] = (struct frame_rect){.x = 10u, .y = 20u, .width = 30u, .height = 40u};
+    /* Age 1 needs only this frame; age 3 needs two remembered frames. */
+    if (!build_partial_redraw_rects(&renderer, &damage, 1, redraw,
+                                    REDRAW_MAX_RECTS, &redraw_count) ||
+        redraw_count != 1u ||
+        build_partial_redraw_rects(&renderer, &damage, 3, redraw,
+                                   REDRAW_MAX_RECTS, &redraw_count) ||
+        build_partial_redraw_rects(&renderer, &damage, 0, redraw,
+                                   REDRAW_MAX_RECTS, &redraw_count)) {
+        fputs("self-test failed: buffer age without history\n", stderr);
+        return 1;
+    }
+    damage_history_push(&renderer, &damage);
+    damage_history_push(&renderer, &damage);
+    if (!build_partial_redraw_rects(&renderer, &damage, 3, redraw,
+                                    REDRAW_MAX_RECTS, &redraw_count) ||
+        redraw_count != 3u) {
+        fputs("self-test failed: buffer age history union\n", stderr);
+        return 1;
+    }
+    static struct damage_set full_damage;
+    full_damage.full = true;
+    damage_history_push(&renderer, &full_damage);
+    if (build_partial_redraw_rects(&renderer, &damage, 2, redraw,
+                                   REDRAW_MAX_RECTS, &redraw_count)) {
+        fputs("self-test failed: full frame in history not honored\n", stderr);
+        return 1;
+    }
+
+    GLint gl_x = 0;
+    GLint gl_y = 0;
+    GLsizei gl_width = 0;
+    GLsizei gl_height = 0;
+    frame_rect_to_gl_scissor(&damage.rects[0], &gl_x, &gl_y, &gl_width, &gl_height);
+    const struct frame_rect corner = {
+        .x = MONITOROS_WIDTH - 2u, .y = 0u, .width = 2u, .height = 2u};
+    GLint cx = 0;
+    GLint cy = 0;
+    GLsizei cw = 0;
+    GLsizei ch = 0;
+    frame_rect_to_gl_scissor(&corner, &cx, &cy, &cw, &ch);
+    if (gl_x != 8 || gl_width != 34 || gl_height != 44 ||
+        gl_y != (GLint)(MONITOROS_HEIGHT - 62u) ||
+        cx != (GLint)(MONITOROS_WIDTH - 4u) || cw != 4 ||
+        cy != (GLint)(MONITOROS_HEIGHT - 4u) || ch != 4) {
+        fputs("self-test failed: GL scissor mapping\n", stderr);
         return 1;
     }
 
