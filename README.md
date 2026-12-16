@@ -28,6 +28,15 @@
 
 ---
 
+> [!NOTE]
+> **Personal fork.** This is Max Blaauw's personal fork of
+> [eriskhan/monitorOS](https://github.com/eriskhan/monitorOS) by Eriskhan
+> Geshaev, MIT licensed. It adds a headphone jack output, the iMac camera as a
+> Mac webcam, USB sharing through VirtualHere, and link-scoped listeners. It is
+> for personal use, not distributed, and much of it is not yet tested on real
+> hardware: see [Fork additions](#fork-additions) and
+> [Unverified](#unverified).
+
 **monitorOS** turns a **2017 27-inch Retina 5K iMac (iMac18,3)** into a
 cable-connected external display for a modern Mac.
 
@@ -249,6 +258,129 @@ From there:
 - unplug and reconnect the Thunderbolt cable whenever needed.
 
 Connection and reconnection are automatic during normal operation.
+
+## Fork additions
+
+### Installing this fork on the iMac
+
+The one-line installer above downloads the upstream release, which does not
+contain these additions. Install from a clone of this fork instead:
+
+```sh
+git clone https://github.com/maxtech20/monitorOS.git
+cd monitorOS
+./scripts/install-imac
+```
+
+### Build fixes to v0.1.1
+
+Upstream v0.1.1 does not build its iMac video worker
+([eriskhan/monitorOS#1](https://github.com/eriskhan/monitorOS/issues/1)):
+`imac5k-stream.c` calls six functions it never defines. This fork adds them
+(EGL buffer-age damage repair and the self-test), plus fixes for stale tests.
+
+### Headphone jack
+
+Plug headphones or speakers into the iMac's 3.5 mm jack. With the default
+setup the audio goes to the PipeWire default sink; WirePlumber moves it to the
+Headphones route when the jack reports plugged in and back to the speakers on
+unplug, and the Mac volume keys follow whichever route is active.
+
+If the iMac shows headphones as a separate sink, or you want to pin one, edit
+`/etc/monitoros/audio-output.env` (created once by the installer, never
+overwritten) and run `sudo systemctl restart monitorosd.service`:
+
+```sh
+MONITOROS_AUDIO_SINK=            # node.name of the speaker/default sink
+MONITOROS_HEADPHONE_SINK=        # node.name of a separate headphone sink
+MONITOROS_HEADPHONE_JACK_CARD=0  # ALSA card with the "Headphone Jack" control
+```
+
+List node names with `wpctl status -n`. In split-sink mode the playback sink
+is chosen when the Mac connects audio; volume and mute follow the jack per
+key press.
+
+### iMac camera as a Mac webcam
+
+`imac-camera` runs on the iMac in appliance mode (`monitoros-camera.service`,
+unprivileged) and serves the camera on TCP 5205. The camera is opened only
+while a Mac is connected, so its light is off otherwise.
+
+On the Mac, run the receiver and feed it into OBS Virtual Camera:
+[apps/camera-receiver-macos/README.md](apps/camera-receiver-macos/README.md).
+A native macOS camera extension is not possible without a paid Apple
+developer account: [docs/camera-extension.md](docs/camera-extension.md).
+
+The 2017 iMac's FaceTime HD camera is most likely a PCIe device that Linux
+only supports through the out-of-tree `facetimehd` driver and firmware
+extracted from Apple's driver package. That is not installed by monitorOS;
+check `ls /dev/video*` first.
+
+### USB ports (Stream Deck, keyboard and mouse charging)
+
+Charging needs nothing: the iMac powers its USB ports while it is on.
+
+To use a device plugged into the iMac (for example an Elgato Stream Deck) on
+the Mac, install the VirtualHere USB server. `install-imac` offers it (default
+no), or run `./scripts/install-virtualhere`. It runs only in appliance mode.
+On the Mac:
+
+1. Install the [VirtualHere client](https://www.virtualhere.com/usb_client_software)
+   (macOS 12 or newer).
+2. If the iMac does not appear, right click "USB Hubs", "Specify Hubs...",
+   and add the iMac's Thunderbolt address with port 7575.
+3. Right click the Stream Deck, choose "Use", then open the Elgato app.
+
+The free VirtualHere tier shares **one device at a time**, without a time
+limit. Webcams and microphones do not work through VirtualHere on macOS,
+which is why the camera has its own bridge. VirtualHere is proprietary; it is
+downloaded from virtualhere.com at install time and checked against its
+published SHA1SUM.
+
+### Ports and security
+
+| Port | Service | Who listens | Scope |
+| --- | --- | --- | --- |
+| 5202 | Video (`MOS5K002`) | `imac5k-stream` | thunderbolt0 link-local peers only |
+| 5203 | Control: brightness, volume, mute | `monitorosd` | thunderbolt0 link-local peers only |
+| 5204 | Speaker audio (`MOSAUD02`) | `imac5k-stream` | thunderbolt0 link-local peers only |
+| 5205 | Camera (`MOSCAM01`) | `imac-camera` | thunderbolt0 link-local peers only |
+| 7575 | VirtualHere USB (optional) | `vhusbd` | all interfaces; ufw limits it to thunderbolt0 |
+
+None of these protocols are authenticated or encrypted. The monitorOS
+listeners still bind `[::]`, but accept a connection only from an IPv6
+link-local address on `thunderbolt0` (`--peer-interface thunderbolt0` in
+`monitorosd.service`, `--interface thunderbolt0` for the camera). The Mac only
+ever connects that way, so this is compatible with existing Mac installs and
+the protocol magics are unchanged. Tradeoff: this stops anything on Wi-Fi or
+Ethernet from reaching these ports, but not a device on the Thunderbolt cable
+itself; a pairing token would cover that, at the cost of a protocol change on
+both sides. On a point-to-point cable to your own Mac, the interface check is
+the proportionate choice.
+
+When ufw is active, the installer also allows these ports only on
+`thunderbolt0`. If ufw is not active, VirtualHere's port 7575 is reachable on
+every interface, since interface binding is a paid VirtualHere feature.
+
+The boot changes are unchanged from upstream: new services hang off
+`monitoros-appliance.target` only, so the normal Omarchy entry stays a clean
+recovery path.
+
+### Unverified
+
+Built and unit tested, **not yet tested on the iMac or with real devices**:
+
+- the v0.1.1 build fixes, including the reconstructed damage-repair rendering;
+- headphone jack detection and route switching on the patched CS8409 driver,
+  and whether headphones are one route or a separate sink;
+- whether the iMac camera exists as a V4L2 device at all (likely needs
+  `facetimehd`), its formats and frame rate, and the light behavior;
+- Bonjour discovery from the camera receiver, OBS `mpjpeg` input and OBS
+  Virtual Camera in FaceTime and Zoom;
+- `vhusbd` in the foreground under `Type=simple` (VirtualHere documents `-b`
+  with `Type=forking`), Mac client approval prompts, and the Elgato app
+  driving the Stream Deck (key images, plugins) through VirtualHere;
+- the link-local peer filter with the real Mac over Thunderbolt.
 
 ## Created by
 

@@ -99,3 +99,37 @@ the licenses of the packages supplied by the target distribution.
 
 A binary or appliance distributor is responsible for satisfying the license
 and notice requirements of the exact system packages it redistributes.
+
+## VirtualHere USB Server (optional, not redistributed)
+
+`scripts/install-virtualhere` downloads the VirtualHere USB Server for Linux
+(`vhusbdx86_64`) from:
+
+```text
+https://www.virtualhere.com/sites/default/files/usbserver/vhusbdx86_64
+```
+
+VirtualHere is proprietary software by VirtualHere Pty. Ltd. It is not part
+of this repository and is not covered by the monitorOS MIT License. It is
+fetched at install time, only if the user opts in, and used under
+VirtualHere's own terms
+(<https://www.virtualhere.com/embedded_server_license>). The unlicensed
+generic build shares one USB device per server. monitorOS does not modify,
+bypass or work around its licensing.
+
+The matching macOS client is installed separately by the user from
+virtualhere.com.
+
+## OBS Studio (user-installed, not redistributed)
+
+The camera's Mac path relies on OBS Studio and its Virtual Camera, installed
+separately by the user from <https://obsproject.com> under its own
+GPL-2.0-or-later license. monitorOS only serves a local MJPEG stream that OBS
+reads; no OBS code is included.
+
+## Linux camera driver (not installed by monitorOS)
+
+If the iMac camera needs the out-of-tree `facetimehd` driver, that driver
+(GPL-2.0) and the camera firmware (Apple proprietary, extracted locally from
+Apple's driver package, not redistributable) are installed by the user and
+are not part of this repository.
