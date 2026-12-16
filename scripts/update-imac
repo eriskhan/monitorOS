@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Update monitorOS on the iMac: pull this fork, then re-run the installer
+# (it handles the update path and rebuilds the 5K patch for a new kernel).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+git pull --ff-only
+exec ./scripts/install-imac "$@"

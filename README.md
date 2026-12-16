@@ -272,6 +272,9 @@ cd monitorOS
 ./scripts/install-imac
 ```
 
+To update later, from the same folder: `./scripts/update-imac` (pulls the
+fork and re-runs the installer). Reboot afterwards if the kernel changed.
+
 ### Build fixes to v0.1.1
 
 Upstream v0.1.1 does not build its iMac video worker
