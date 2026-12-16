@@ -447,7 +447,11 @@ static int self_test(void)
     encode_header(&original, bytes);
     struct camera_header decoded;
     if (decode_header(bytes, &decoded) != 0 ||
-        memcmp(&original, &decoded, sizeof(original)) != 0 ||
+        decoded.frame_id != original.frame_id ||
+        decoded.timestamp_ns != original.timestamp_ns ||
+        decoded.width != original.width || decoded.height != original.height ||
+        decoded.codec != original.codec || decoded.stride != original.stride ||
+        decoded.payload_size != original.payload_size ||
         memcmp(bytes, "MOSCAM01\x00\x00\x00\x30", 12u) != 0) {
         fputs("camera self-test failed: header round trip\n", stderr);
         return 1;
