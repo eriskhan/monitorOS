@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Installs the VirtualHere USB server (free tier: one shared device) for
+# monitorOS appliance mode. VirtualHere is proprietary; it is downloaded from
+# virtualhere.com at install time and never redistributed by monitorOS.
+set -euo pipefail
+
+BASE_URL=https://www.virtualhere.com/sites/default/files/usbserver
+BINARY_NAME=vhusbdx86_64
+BIN=/usr/local/bin/vhusbd
+CONF_DIR=/etc/virtualhere
+UNIT=/etc/systemd/system/virtualhere.service
+PORT=7575
+
+say()  { printf '\033[1;35mmonitorOS\033[0m  %s\n' "$*"; }
+die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# verify_checksum FILE SHA1SUM NAME: SHA1SUM is "<40 hex>  <file>" per line.
+# Match the exact name (vhusbdx86_64al and vhusbdx86_64bl also exist) and
+# refuse on a missing, duplicate, malformed or different entry.
+verify_checksum() {
+    local file=$1 sums=$2 name=$3 actual
+    local -a expected
+    mapfile -t expected < <(awk -v name="$name" '$2 == name { print tolower($1) }' "$sums")
+    (( ${#expected[@]} == 1 )) ||
+        die "SHA1SUM has ${#expected[@]} entries for $name; refusing to install"
+    [[ ${expected[0]} =~ ^[0-9a-f]{40}$ ]] || die "SHA1SUM entry for $name is malformed"
+    actual="$(sha1sum "$file" | awk '{print $1}')"
+    [[ "$actual" == "${expected[0]}" ]] ||
+        die "checksum mismatch for $name (expected ${expected[0]}, got $actual); refusing to install"
+}
+
+main() {
+[[ ${EUID} -ne 0 ]] || die "run install-virtualhere as your normal user; it will use sudo when needed"
+[[ "$(uname -s)" == Linux ]] || die "VirtualHere server install is Linux only"
+[[ "$(uname -m)" == x86_64 ]] || die "only x86_64 is supported (detected $(uname -m))"
+for tool in curl sha1sum awk systemctl install mktemp; do
+    command -v "$tool" >/dev/null 2>&1 || die "required tool '$tool' is not available"
+done
+
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/monitoros-virtualhere.XXXXXX")"
+trap 'rm -rf "$workdir"' EXIT
+local changed
+
+say "downloading VirtualHere USB server ($BINARY_NAME) and SHA1SUM"
+curl -fsSL --retry 3 "$BASE_URL/$BINARY_NAME" -o "$workdir/$BINARY_NAME" ||
+    die "could not download $BASE_URL/$BINARY_NAME"
+curl -fsSL --retry 3 "$BASE_URL/SHA1SUM" -o "$workdir/SHA1SUM" ||
+    die "could not download $BASE_URL/SHA1SUM"
+
+verify_checksum "$workdir/$BINARY_NAME" "$workdir/SHA1SUM" "$BINARY_NAME"
+say "checksum verified"
+
+sudo -v
+changed=0
+if ! sudo cmp -s "$workdir/$BINARY_NAME" "$BIN" 2>/dev/null; then
+    sudo install -D -m755 "$workdir/$BINARY_NAME" "$BIN"
+    changed=1
+fi
+# vhusbd rewrites config.ini itself; only ensure the directory exists.
+sudo install -d -m755 "$CONF_DIR"
+
+cat > "$workdir/virtualhere.service" <<UNIT_EOF
+[Unit]
+Description=VirtualHere USB server (monitorOS appliance mode)
+PartOf=monitoros-appliance.target
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=$BIN -c $CONF_DIR/config.ini
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=monitoros-appliance.target
+UNIT_EOF
+if ! sudo cmp -s "$workdir/virtualhere.service" "$UNIT" 2>/dev/null; then
+    sudo install -m644 "$workdir/virtualhere.service" "$UNIT"
+    sudo systemctl daemon-reload
+    changed=1
+fi
+sudo systemctl enable virtualhere.service >/dev/null 2>&1 ||
+    die "could not enable virtualhere.service"
+
+# Appliance mode only: start now only if we are already in it. Otherwise it
+# starts with monitoros-appliance.target on the next appliance boot.
+if systemctl is-active --quiet monitoros-appliance.target; then
+    if (( changed )); then
+        sudo systemctl restart virtualhere.service
+    else
+        sudo systemctl start virtualhere.service
+    fi
+    say "virtualhere.service running"
+else
+    say "virtualhere.service enabled; it starts in monitorOS Appliance mode"
+fi
+
+if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q '^Status: active'; then
+    if ! sudo ufw status 2>/dev/null | grep -E "$PORT.*thunderbolt0|thunderbolt0.*$PORT" >/dev/null; then
+        say "allowing VirtualHere on TCP/$PORT over thunderbolt0"
+        sudo ufw allow in on thunderbolt0 to any port "$PORT" proto tcp comment 'VirtualHere USB'
+    else
+        say "VirtualHere firewall rule already present"
+    fi
+else
+    say "ufw is not active: TCP/$PORT is reachable on every network interface"
+fi
+
+cat <<'DONE'
+
+  VirtualHere USB server installed (free tier: one shared USB device at a time).
+
+  On the Mac:
+    1. Install the VirtualHere client for macOS 12+ (Universal):
+       https://www.virtualhere.com/usb_client_software
+    2. Open it. If the iMac does not show up on its own, right click
+       "USB Hubs", choose "Specify Hubs...", and add the iMac's Thunderbolt
+       address with port 7575.
+    3. Right click the Stream Deck under the iMac hub and choose "Use".
+    4. Open the Elgato Stream Deck app; the device should appear.
+  Webcams and microphones do not work through VirtualHere on macOS; use the
+  monitorOS camera bridge for the iMac camera.
+
+DONE
+}
+
+# Sourcing (tests) defines functions only.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi

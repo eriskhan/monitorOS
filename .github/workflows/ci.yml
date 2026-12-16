@@ -35,6 +35,8 @@ jobs:
           bash -n scripts/install
           bash -n scripts/install-imac
           bash -n scripts/install-device
+          bash -n scripts/install-virtualhere
+          bash scripts/tests/install-virtualhere.sh
           bash -n scripts/release-macos
           bash -n scripts/version
           scripts/version | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
