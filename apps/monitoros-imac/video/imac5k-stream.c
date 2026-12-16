@@ -1810,6 +1810,68 @@ static void print_metrics(const struct stream_metrics *metrics,
            timing_mean(&metrics->total), metrics->total.max_ms);
 }
 
+static int self_test(void)
+{
+    uint8_t bytes[FRAME_HEADER_SIZE] = {0};
+    memcpy(bytes, FRAME_MAGIC_V2, 8);
+    write_be32(bytes + 8, FRAME_HEADER_SIZE);
+    write_be64(bytes + 12, 42u);
+    write_be64(bytes + 20, 123456789u);
+    write_be32(bytes + 28, MONITOROS_WIDTH);
+    write_be32(bytes + 32, MONITOROS_HEIGHT);
+    write_be32(bytes + 36, FRAME_FOURCC_YUVF);
+    write_be32(bytes + 40, 1u);
+    write_be32(bytes + 44, FRAME_YUV422_STRIDE);
+    write_be32(bytes + 52, FRAME_YUV422_BYTES);
+
+    struct frame_header header = {0};
+    if (parse_frame_header(bytes, &header) != 0 ||
+        header.frame_id != 42u || header.pts_nanos != 123456789u ||
+        header.rect_count != 0u) {
+        fputs("self-test failed: valid full frame rejected\n", stderr);
+        return 1;
+    }
+
+    write_be32(bytes + 60, FRAME_MAX_RECTS + 1u);
+    if (parse_frame_header(bytes, &header) == 0) {
+        fputs("self-test failed: too many rects accepted\n", stderr);
+        return 1;
+    }
+    write_be32(bytes + 60, 0u);
+    write_be32(bytes + 28, 1920u);
+    if (parse_frame_header(bytes, &header) == 0) {
+        fputs("self-test failed: wrong geometry accepted\n", stderr);
+        return 1;
+    }
+    write_be32(bytes + 28, MONITOROS_WIDTH);
+    bytes[0] = 'X';
+    if (parse_frame_header(bytes, &header) == 0) {
+        fputs("self-test failed: wrong magic accepted\n", stderr);
+        return 1;
+    }
+
+    char host[NI_MAXHOST];
+    char service[NI_MAXSERV];
+    if (split_bind_target("[fe80::1%thunderbolt0]:5202", host, sizeof(host),
+                          service, sizeof(service)) != 0 ||
+        strcmp(host, "fe80::1%thunderbolt0") != 0 ||
+        strcmp(service, "5202") != 0 ||
+        split_bind_target("127.0.0.1:5202", host, sizeof(host),
+                          service, sizeof(service)) == 0 ||
+        split_bind_target("[::]5202", host, sizeof(host),
+                          service, sizeof(service)) == 0) {
+        fputs("self-test failed: bind target parsing\n", stderr);
+        return 1;
+    }
+
+    if (monitoros_audio_self_test() != 0) {
+        return 1;
+    }
+
+    puts("imac5k-stream self-test passed");
+    return 0;
+}
+
 static void usage(const char *program)
 {
     printf("usage: %s [--device /dev/dri/cardN] [--bind TARGET] "
