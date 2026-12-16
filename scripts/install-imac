@@ -438,6 +438,7 @@ sudo make -C "$ROOT/apps/monitoros-imac" install
 sudo systemctl daemon-reload
 sudo systemd-analyze verify \
     /usr/lib/systemd/system/monitorosd.service \
+    /usr/lib/systemd/system/monitoros-camera.service \
     /usr/lib/systemd/system/monitoros-appliance.target >/dev/null
 
 # Preserve graphical.target as the recovery behavior of the normal Omarchy boot
@@ -477,6 +478,13 @@ if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q '^Sta
     else
         say "monitorOS speaker audio firewall rule already present"
     fi
+
+    if ! sudo ufw status 2>/dev/null | grep -E '5205.*thunderbolt0|thunderbolt0.*5205' >/dev/null; then
+        say "allowing monitorOS camera on TCP/5205 over thunderbolt0"
+        sudo ufw allow in on thunderbolt0 to any port 5205 proto tcp comment 'monitorOS camera'
+    else
+        say "monitorOS camera firewall rule already present"
+    fi
 fi
 
 # Disk encryption is deliberately outside monitorOS's scope. For unattended
@@ -496,6 +504,7 @@ fi
 if (( was_active )); then
     say "restarting monitorOS service"
     sudo systemctl start monitorosd.service
+    sudo systemctl try-restart monitoros-camera.service
 fi
 
 say "installation complete"

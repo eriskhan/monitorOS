@@ -52,6 +52,7 @@ jobs:
         run: |
           make -C apps/monitoros-imac/video stream
           make -C apps/monitoros-imac/video stream-test
+          make -C apps/monitoros-imac/video camera camera-test
           cargo build --release -p monitoros-imac
           make -C apps/monitoros-imac install-test
           make -C apps/monitoros-imac service-test
