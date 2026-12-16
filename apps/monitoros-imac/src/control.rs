@@ -7,6 +7,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use crate::audio::AudioConfig;
+
 pub const DEFAULT_CONTROL_BIND: &str = "[::]:5203";
 pub const DEFAULT_BACKLIGHT_ROOT: &str = "/sys/class/backlight/acpi_video0";
 
@@ -57,7 +59,7 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
-    pub fn start(bind: &str, backlight_root: &Path) -> io::Result<Self> {
+    pub fn start(bind: &str, backlight_root: &Path, audio: AudioConfig) -> io::Result<Self> {
         let listener = TcpListener::bind(bind)?;
         let max_brightness = read_value(&backlight_root.join("max_brightness"))?;
         if max_brightness == 0 {
@@ -115,6 +117,7 @@ impl ControlServer {
                     max_brightness,
                     thread_current,
                     thread_write,
+                    Arc::new(audio),
                 )
             })?;
 
@@ -171,6 +174,7 @@ fn serve(
     max_brightness: u32,
     current_unit: Arc<Mutex<u8>>,
     brightness_write: Arc<OwnedFd>,
+    audio: Arc<AudioConfig>,
 ) {
     for incoming in listener.incoming() {
         match incoming {
@@ -178,6 +182,7 @@ fn serve(
                 let client_backlight_root = backlight_root.clone();
                 let client_current = Arc::clone(&current_unit);
                 let client_write = Arc::clone(&brightness_write);
+                let client_audio = Arc::clone(&audio);
                 if let Err(error) = thread::Builder::new()
                     .name("monitoros-control-client".to_string())
                     .spawn(move || {
@@ -187,6 +192,7 @@ fn serve(
                             max_brightness,
                             &client_current,
                             client_write.as_raw_fd(),
+                            &client_audio,
                         ) {
                             eprintln!("monitorosd: control client ended with error: {error}");
                         }
@@ -208,6 +214,7 @@ fn handle_client(
     max_brightness: u32,
     current_unit: &Mutex<u8>,
     brightness_output_fd: RawFd,
+    audio: &AudioConfig,
 ) -> io::Result<()> {
     println!(
         "monitorosd: control client connected from {}",
@@ -257,11 +264,11 @@ fn handle_client(
                 write_response(&mut stream, RESPONSE_MAGIC, unit)?;
             }
             ControlRequest::SetVolumeUnit(unit) => {
-                apply_volume_unit(unit)?;
+                apply_volume_unit(audio, unit)?;
                 write_response(&mut stream, VOLUME_RESPONSE_MAGIC, unit)?;
             }
             ControlRequest::SetMute(muted) => {
-                apply_mute(muted)?;
+                apply_mute(audio, muted)?;
                 write_response(&mut stream, MUTE_RESPONSE_MAGIC, u8::from(muted))?;
             }
         }
@@ -435,17 +442,21 @@ fn write_response(stream: &mut impl Write, magic: &[u8; 8], value: u8) -> io::Re
     stream.write_all(&response)
 }
 
-fn apply_volume_unit(unit: u8) -> io::Result<()> {
+// Resolved per command so a jack change between commands targets the sink
+// that is playing now (see audio.rs).
+fn apply_volume_unit(audio: &AudioConfig, unit: u8) -> io::Result<()> {
     let scalar = volume_scalar(unit);
-    run_wpctl(&["set-volume", "@DEFAULT_AUDIO_SINK@", scalar.as_str()])?;
-    println!("monitorosd: speaker volume {unit}/255 ({scalar})");
+    let target = audio.volume_target();
+    run_wpctl(&["set-volume", &target, scalar.as_str()])?;
+    println!("monitorosd: volume {unit}/255 ({scalar}) on {target}");
     Ok(())
 }
 
-fn apply_mute(muted: bool) -> io::Result<()> {
+fn apply_mute(audio: &AudioConfig, muted: bool) -> io::Result<()> {
     let value = if muted { "1" } else { "0" };
-    run_wpctl(&["set-mute", "@DEFAULT_AUDIO_SINK@", value])?;
-    println!("monitorosd: speaker mute={muted}");
+    let target = audio.volume_target();
+    run_wpctl(&["set-mute", &target, value])?;
+    println!("monitorosd: mute={muted} on {target}");
     Ok(())
 }
 

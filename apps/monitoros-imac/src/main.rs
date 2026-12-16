@@ -1,3 +1,4 @@
+mod audio;
 mod control;
 mod discovery;
 mod drm;
@@ -29,6 +30,7 @@ struct Options {
     device: Option<PathBuf>,
     drm_sysfs_root: PathBuf,
     video_worker: PathBuf,
+    audio: audio::AudioConfig,
     self_test: bool,
     show_help: bool,
 }
@@ -43,6 +45,7 @@ impl Default for Options {
             device: None,
             drm_sysfs_root: PathBuf::from(DRM_SYSFS_ROOT),
             video_worker: PathBuf::from(DEFAULT_VIDEO_WORKER),
+            audio: audio::AudioConfig::default(),
             self_test: false,
             show_help: false,
         }
@@ -186,6 +189,14 @@ fn spawn_video_worker(options: &Options, device: &Path, brightness_fd: RawFd) ->
         .arg(&options.bind)
         .arg("--brightness-fd")
         .arg(brightness_fd.to_string())
+        .args(
+            options
+                .audio
+                .current_sink()
+                .map(|sink| ["--audio-sink", sink])
+                .into_iter()
+                .flatten(),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -209,7 +220,15 @@ fn spawn_video_worker(options: &Options, device: &Path, brightness_fd: RawFd) ->
     command.spawn()
 }
 
-fn run_daemon(options: Options) -> io::Result<()> {
+fn run_daemon(mut options: Options) -> io::Result<()> {
+    // A bad audio-output.env must never take the display down with it.
+    options.audio = audio::AudioConfig::from_env().unwrap_or_else(|error| {
+        eprintln!(
+            "monitorosd: ignoring audio output config: {error}; using the PipeWire default sink"
+        );
+        audio::AudioConfig::default()
+    });
+    println!("monitorosd: audio {}", audio::describe(&options.audio));
     println!(
         "monitorosd: interface={} bind={} control_bind={} backlight={} device={} worker={}",
         options.interface,
@@ -227,8 +246,11 @@ fn run_daemon(options: Options) -> io::Result<()> {
     let mut links = link::LinkMonitor::new(&options.interface)?;
     try_load_thunderbolt_net();
 
-    let control_server =
-        control::ControlServer::start(&options.control_bind, &options.backlight_root)?;
+    let control_server = control::ControlServer::start(
+        &options.control_bind,
+        &options.backlight_root,
+        options.audio.clone(),
+    )?;
 
     let service_port = bind_port(&options.bind).map_err(io::Error::other)?;
     let _advertiser = match discovery::Advertiser::start(&options.interface, service_port) {
@@ -488,6 +510,18 @@ fn self_test() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     if selected.map(|device| device.path) != options.device {
         return Err("explicit device override must bypass discovery".to_string());
+    }
+
+    let audio_config = audio::AudioConfig {
+        sink: Some("speaker".to_string()),
+        headphone_sink: Some("headphones".to_string()),
+        jack_card: "0".to_string(),
+    };
+    if audio::select_sink(&audio_config, Some(true)) != Some("headphones")
+        || audio::select_sink(&audio_config, Some(false)) != Some("speaker")
+        || audio::select_sink(&audio::AudioConfig::default(), Some(true)).is_some()
+    {
+        return Err("audio sink selection must follow the headphone jack".to_string());
     }
 
     println!("monitorosd self-test passed");
