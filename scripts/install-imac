@@ -493,6 +493,16 @@ fi
 # monitoros-appliance.target.
 sudo /usr/lib/monitoros/refresh-boot-entry
 
+# Optional, proprietary, off by default: shares one iMac USB device (for
+# example a Stream Deck) with the Mac. Re-running it is safe.
+printf '\n'
+if confirm "Install the VirtualHere USB server (free tier, shares one USB device such as a Stream Deck)?" no; then
+    bash "$ROOT/scripts/install-virtualhere" ||
+        warn "VirtualHere installation failed; monitorOS itself is installed"
+else
+    say "skipping VirtualHere USB sharing"
+fi
+
 if (( collect_analytics )); then
     record_analytics_start
     say "analytics collection enabled; observation marker: $OBSERVATION_DIR"
