@@ -36,6 +36,7 @@ jobs:
           bash -n scripts/install-imac
           bash -n scripts/install-device
           bash -n scripts/install-virtualhere
+          bash -n scripts/install-storage
           bash scripts/tests/install-virtualhere.sh
           bash -n scripts/release-macos
           bash -n scripts/version

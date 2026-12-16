@@ -133,3 +133,10 @@ If the iMac camera needs the out-of-tree `facetimehd` driver, that driver
 (GPL-2.0) and the camera firmware (Apple proprietary, extracted locally from
 Apple's driver package, not redistributable) are installed by the user and
 are not part of this repository.
+
+## Samba (optional, system package)
+
+`scripts/install-storage` installs the distribution's `samba` package with
+pacman and writes a configuration for it. Samba is GPL-3.0-or-later, is not
+vendored or redistributed by this repository, and keeps its upstream
+license.
