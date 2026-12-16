@@ -149,7 +149,6 @@ fn bind_port(target: &str) -> Result<u16, String> {
         .ok_or_else(|| "listener port must be in 1...65535".to_string())
 }
 
-
 fn run_command(program: &str, args: &[&str]) -> io::Result<()> {
     let output = process::command(program).args(args).output()?;
     if output.status.success() {
@@ -178,11 +177,7 @@ fn try_load_thunderbolt_net() {
     }
 }
 
-fn spawn_video_worker(
-    options: &Options,
-    device: &Path,
-    brightness_fd: RawFd,
-) -> io::Result<Child> {
+fn spawn_video_worker(options: &Options, device: &Path, brightness_fd: RawFd) -> io::Result<Child> {
     let mut command = process::command(&options.video_worker);
     command
         .arg("--device")
@@ -204,12 +199,7 @@ fn spawn_video_worker(
             if flags < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if libc::fcntl(
-                brightness_fd,
-                libc::F_SETFD,
-                flags & !libc::FD_CLOEXEC,
-            ) < 0
-            {
+            if libc::fcntl(brightness_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -237,18 +227,14 @@ fn run_daemon(options: Options) -> io::Result<()> {
     let mut links = link::LinkMonitor::new(&options.interface)?;
     try_load_thunderbolt_net();
 
-    let control_server = control::ControlServer::start(
-        &options.control_bind,
-        &options.backlight_root,
-    )?;
+    let control_server =
+        control::ControlServer::start(&options.control_bind, &options.backlight_root)?;
 
     let service_port = bind_port(&options.bind).map_err(io::Error::other)?;
     let _advertiser = match discovery::Advertiser::start(&options.interface, service_port) {
         Ok(advertiser) => Some(advertiser),
         Err(error) => {
-            eprintln!(
-                "warning: monitorOS Bonjour advertisement unavailable: {error}"
-            );
+            eprintln!("warning: monitorOS Bonjour advertisement unavailable: {error}");
             None
         }
     };
@@ -257,13 +243,7 @@ fn run_daemon(options: Options) -> io::Result<()> {
         options.interface
     );
     let mut worker: Option<Child> = None;
-    let result = supervise(
-        &options,
-        &signals,
-        &mut links,
-        &mut worker,
-        &control_server,
-    );
+    let result = supervise(&options, &signals, &mut links, &mut worker, &control_server);
     // Notification failures (including lost netlink events) must also close
     // any old accepted connection. This applies outside systemd as well.
     if let Err(error) = &result {
@@ -412,18 +392,12 @@ fn supervise(
             }
             if let Ok(Some(device)) = selection {
                 if let Err(error) = control_server.prepare_worker() {
-                    eprintln!(
-                        "monitorosd: failed to seed video-worker brightness: {error}"
-                    );
+                    eprintln!("monitorosd: failed to seed video-worker brightness: {error}");
                     next_worker_attempt = now + RETRY_DELAY;
                     continue;
                 }
 
-                match spawn_video_worker(
-                    options,
-                    &device.path,
-                    control_server.output_fd(),
-                ) {
+                match spawn_video_worker(options, &device.path, control_server.output_fd()) {
                     Ok(child) => {
                         worker_starts = worker_starts.saturating_add(1);
                         println!(
