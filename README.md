@@ -273,7 +273,13 @@ cd monitorOS
 ```
 
 To update later, from the same folder: `./scripts/update-imac` (pulls the
-fork and re-runs the installer). Reboot afterwards if the kernel changed.
+fork, re-runs the installer, offers a reboot if the kernel changed).
+
+To update from the Mac instead, run `./scripts/install-ssh` on the iMac once
+(SSH with the Mac's key only, Thunderbolt link-local only), add the
+`Host imac` block it prints to `~/.ssh/config` on the Mac, then double-click
+`scripts/Update iMac.command` in the fork on the Mac. Use a Mac with its own
+screen: the iMac display goes dark while monitorOS restarts.
 
 ### Build fixes to v0.1.1
 
@@ -372,6 +378,7 @@ the hard disk half of a Fusion Drive is slow.
 | 5204 | Speaker audio (`MOSAUD02`) | `imac5k-stream` | thunderbolt0 link-local peers only |
 | 5205 | Camera (`MOSCAM01`) | `imac-camera` | thunderbolt0 link-local peers only |
 | 445 | SMB storage (optional) | `smbd` | link-local peers only, password; ufw limits it to thunderbolt0 |
+| 22 | SSH for updates from the Mac (optional) | `sshd` | link-local peers only (`AllowUsers`), key only; ufw limits it to thunderbolt0 |
 | 7575 | VirtualHere USB (optional) | `vhusbd` | all interfaces; ufw limits it to thunderbolt0 |
 
 None of these protocols are authenticated or encrypted. The monitorOS
