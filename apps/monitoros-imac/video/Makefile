@@ -9,11 +9,11 @@ LDLIBS += $(shell $(PKG_CONFIG) --libs libdrm)
 STREAM_CPPFLAGS := $(shell $(PKG_CONFIG) --cflags gbm egl glesv2 alsa samplerate)
 STREAM_LDLIBS := $(shell $(PKG_CONFIG) --libs gbm egl glesv2 alsa samplerate)
 
-.PHONY: all clean test stream stream-test
+.PHONY: all clean test stream stream-test camera camera-test
 
-all: stream
+all: stream camera
 
-test: stream-test
+test: stream-test camera-test
 
 stream: imac5k-stream
 
@@ -23,5 +23,13 @@ imac5k-stream: imac5k-stream.c imac5k-audio.c imac5k-audio.h imac5k-kms.c imac5k
 stream-test: imac5k-stream
 	./imac5k-stream --self-test
 
+camera: imac-camera
+
+imac-camera: imac-camera.c
+	$(CC) $(CFLAGS) imac-camera.c -o $@ $(LDFLAGS)
+
+camera-test: imac-camera
+	./imac-camera --self-test
+
 clean:
-	rm -f imac5k-stream
+	rm -f imac5k-stream imac-camera
