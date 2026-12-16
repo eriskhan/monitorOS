@@ -71,6 +71,11 @@ jobs:
           swift build -c release --package-path apps/helper-macos
           swift run -c release --package-path apps/helper-macos monitoros-helper --self-test
 
+      - name: Test and build camera receiver
+        run: |
+          swift test --package-path apps/camera-receiver-macos
+          swift build -c release --package-path apps/camera-receiver-macos
+
       - name: Build controller
         run: swift build -c release --package-path apps/controller-macos
 
