@@ -344,14 +344,21 @@ it (default no), or run `./scripts/install-storage`. It installs Samba, shares
 `/srv/imac-storage` as **iMac**, and asks for a password for your iMac user.
 monitorosd then advertises it over Bonjour, so on the Mac it appears in the
 Finder sidebar as **monitorOS iMac**: click it, Connect As your iMac user, and
-tick Remember. To share another folder, for example a second internal disk
-mounted at `/mnt/data`, run
-`MONITOROS_SHARE_DIR=/mnt/data/shared ./scripts/install-storage`.
+tick Remember.
+
+Fusion Drive iMacs have two internal disks, an SSD and a hard disk, and
+Omarchy is usually installed on only one. The installer looks for an internal
+disk with nothing mounted from it, shows it, and offers to erase it and use it
+for the share (ext4, label `imac-storage`, mounted at `/srv/imac-storage` from
+`/etc/fstab` with `nofail`, so a dead disk never blocks the boot). You must
+type the device name to confirm; Enter skips. To share some other folder
+instead, run `MONITOROS_SHARE_DIR=/mnt/data/shared ./scripts/install-storage`
+(this skips the disk check).
 
 The share accepts only link-local peers (`hosts allow = fe80::/10`, checked
 by the installer with `testparm` before it is installed) and requires the
 password. Throughput is limited by Samba and the drive rather than the cable;
-a 2017 iMac may have a Fusion Drive whose spinning half is slow.
+the hard disk half of a Fusion Drive is slow.
 
 ### Ports and security
 
