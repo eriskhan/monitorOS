@@ -35,7 +35,7 @@ impl Daemon {
         ));
         fs::create_dir(&root).unwrap();
         let control_port = 30_000 + (instance % 20_000) as u16;
-        let control_bind = format!("127.0.0.1:{control_port}");
+        let control_bind = format!("[::1]:{control_port}");
         for name in if stub_ip {
             &["ip", "modprobe"][..]
         } else {
