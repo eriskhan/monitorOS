@@ -44,6 +44,11 @@ impl Daemon {
             executable(&root.join(name), "#!/bin/sh\nexit 0\n");
         }
         executable(&root.join("worker"), "#!/bin/sh\ntrap 'printf \"stopped %s\\n\" \"$$\" >> \"$M0_TEST_EVENTS\"; exit 0' TERM INT\nprintf 'started %s\\n' \"$$\" >> \"$M0_TEST_EVENTS\"\nwhile :; do sleep 0.02; done\n");
+        // The control server needs a backlight; give it a fake sysfs one.
+        let backlight = root.join("backlight");
+        fs::create_dir(&backlight).unwrap();
+        fs::write(backlight.join("max_brightness"), "100\n").unwrap();
+        fs::write(backlight.join("brightness"), "50\n").unwrap();
         let log = fs::File::create(root.join("daemon.log")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_monitorosd"));
         command.arg("--drm-sysfs-root").arg(root.join("drm"));
@@ -56,8 +61,10 @@ impl Daemon {
                 interface,
                 "--control-bind",
                 control_bind.as_str(),
-                "--video-worker",
+                "--backlight-root",
             ])
+            .arg(&backlight)
+            .arg("--video-worker")
             .arg(root.join("worker"))
             .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
             .env("M0_TEST_EVENTS", root.join("events"))
