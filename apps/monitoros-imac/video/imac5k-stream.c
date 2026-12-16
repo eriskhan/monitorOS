@@ -2045,7 +2045,8 @@ static int self_test(void)
 static void usage(const char *program)
 {
     printf("usage: %s [--device /dev/dri/cardN] [--bind TARGET] "
-           "[--brightness-fd FD] [--audio-sink NODE] [--self-test]\n",
+           "[--brightness-fd FD] [--audio-sink NODE] [--peer-interface IF] "
+           "[--self-test]\n",
            program);
     puts("");
     puts("receives monitorOS 5120x2880 packed 4:2:2/yuvf updates");
@@ -2060,6 +2061,7 @@ int main(int argc, char **argv)
     const char *bind_address = DEFAULT_BIND;
     int brightness_fd = -1;
     const char *audio_sink_name = NULL;
+    const char *peer_interface = NULL;
     bool run_self_test = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -2091,6 +2093,12 @@ int main(int argc, char **argv)
                 return 64;
             }
             brightness_fd = (int)parsed;
+        } else if (strcmp(argv[i], "--peer-interface") == 0) {
+            if (++i >= argc) {
+                fputs("--peer-interface requires an interface name\n", stderr);
+                return 64;
+            }
+            peer_interface = argv[i];
         } else if (strcmp(argv[i], "--audio-sink") == 0) {
             if (++i >= argc) {
                 fputs("--audio-sink requires a PipeWire node.name\n", stderr);
@@ -2174,7 +2182,7 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    if (monitoros_audio_sink_create(&audio_sink, audio_sink_name) != 0) {
+    if (monitoros_audio_sink_create(&audio_sink, audio_sink_name, peer_interface) != 0) {
         fprintf(stderr,
                 "failed to start speaker audio sink: %s\n",
                 strerror(errno));
@@ -2189,14 +2197,26 @@ int main(int argc, char **argv)
     printf("listening on %s for 5120x2880 yuvf frames\n", bind_address);
     fflush(stdout);
 
-    client_fd = accept4(listener_fd, NULL, NULL, SOCK_CLOEXEC);
-    if (client_fd < 0) {
-        if (errno == EINTR && stop_requested) {
-            result = 0;
+    for (;;) {
+        struct sockaddr_in6 peer = {0};
+        socklen_t peer_length = sizeof(peer);
+        client_fd = accept4(listener_fd, (struct sockaddr *)&peer,
+                            &peer_length, SOCK_CLOEXEC);
+        if (client_fd < 0) {
+            if (errno == EINTR && stop_requested) {
+                result = 0;
+                goto cleanup;
+            }
+            perror("accept4");
             goto cleanup;
         }
-        perror("accept4");
-        goto cleanup;
+        if (monitoros_peer_allowed(&peer, peer_interface)) {
+            break;
+        }
+        fprintf(stderr, "refused video client not on %s link-local\n",
+                peer_interface);
+        close(client_fd);
+        client_fd = -1;
     }
 
     int receive_buffer_bytes = 0;

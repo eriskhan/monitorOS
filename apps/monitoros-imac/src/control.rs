@@ -1,6 +1,7 @@
+use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -59,7 +60,12 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
-    pub fn start(bind: &str, backlight_root: &Path, audio: AudioConfig) -> io::Result<Self> {
+    pub fn start(
+        bind: &str,
+        backlight_root: &Path,
+        audio: AudioConfig,
+        peer_interface: Option<String>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(bind)?;
         let max_brightness = read_value(&backlight_root.join("max_brightness"))?;
         if max_brightness == 0 {
@@ -118,6 +124,7 @@ impl ControlServer {
                     thread_current,
                     thread_write,
                     Arc::new(audio),
+                    peer_interface,
                 )
             })?;
 
@@ -175,9 +182,16 @@ fn serve(
     current_unit: Arc<Mutex<u8>>,
     brightness_write: Arc<OwnedFd>,
     audio: Arc<AudioConfig>,
+    peer_interface: Option<String>,
 ) {
     for incoming in listener.incoming() {
         match incoming {
+            Ok(stream) if !peer_permitted(&stream, peer_interface.as_deref()) => {
+                eprintln!(
+                    "monitorosd: refused control client not on {} link-local",
+                    peer_interface.as_deref().unwrap_or("?")
+                );
+            }
             Ok(stream) => {
                 let client_backlight_root = backlight_root.clone();
                 let client_current = Arc::clone(&current_unit);
@@ -205,6 +219,32 @@ fn serve(
                 eprintln!("monitorosd: control accept failed: {error}");
             }
         }
+    }
+}
+
+/// With an interface set, only IPv6 link-local peers on that link may connect.
+/// Resolved per connection: thunderbolt0 is deleted when the cable is pulled.
+fn peer_permitted(stream: &TcpStream, interface: Option<&str>) -> bool {
+    let Some(interface) = interface else {
+        return true;
+    };
+    let Ok(name) = CString::new(interface) else {
+        return false;
+    };
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    stream
+        .peer_addr()
+        .is_ok_and(|peer| link_local_on(&peer, index))
+}
+
+pub fn link_local_on(peer: &SocketAddr, interface_index: u32) -> bool {
+    match peer {
+        SocketAddr::V6(peer) => {
+            interface_index != 0
+                && peer.ip().segments()[0] & 0xffc0 == 0xfe80
+                && peer.scope_id() == interface_index
+        }
+        SocketAddr::V4(_) => false,
     }
 }
 
@@ -514,6 +554,19 @@ fn write_sysfs_value(writer: &mut impl Write, value: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_filter_accepts_only_link_local_on_the_interface() {
+        let peer = |text: &str| text.parse::<SocketAddr>().unwrap();
+        assert!(link_local_on(&peer("[fe80::1%5]:50000"), 5));
+        assert!(link_local_on(&peer("[febf::1%5]:50000"), 5));
+        assert!(!link_local_on(&peer("[fe80::1%4]:50000"), 5));
+        assert!(!link_local_on(&peer("[fe80::1%5]:50000"), 0));
+        assert!(!link_local_on(&peer("[fec0::1%5]:50000"), 5));
+        assert!(!link_local_on(&peer("[2001:db8::1]:50000"), 5));
+        assert!(!link_local_on(&peer("[::1]:50000"), 5));
+        assert!(!link_local_on(&peer("169.254.1.1:50000"), 5));
+    }
 
     #[test]
     fn protocol_accepts_steps_and_absolute_brightness() {

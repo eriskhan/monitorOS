@@ -31,6 +31,7 @@ struct Options {
     drm_sysfs_root: PathBuf,
     video_worker: PathBuf,
     audio: audio::AudioConfig,
+    peer_interface: Option<String>,
     self_test: bool,
     show_help: bool,
 }
@@ -46,6 +47,7 @@ impl Default for Options {
             drm_sysfs_root: PathBuf::from(DRM_SYSFS_ROOT),
             video_worker: PathBuf::from(DEFAULT_VIDEO_WORKER),
             audio: audio::AudioConfig::default(),
+            peer_interface: None,
             self_test: false,
             show_help: false,
         }
@@ -83,6 +85,11 @@ impl Options {
                     index += 1;
                     options.video_worker = PathBuf::from(value(args, index, "--video-worker")?);
                 }
+                "--peer-interface" => {
+                    index += 1;
+                    options.peer_interface =
+                        Some(value(args, index, "--peer-interface")?.to_string());
+                }
                 "--drm-sysfs-root" => {
                     index += 1;
                     options.drm_sysfs_root = PathBuf::from(value(args, index, "--drm-sysfs-root")?);
@@ -99,6 +106,11 @@ impl Options {
             || options.interface.len() >= libc::IFNAMSIZ
         {
             return Err("--interface must be a Linux interface name".to_string());
+        }
+        if options.peer_interface.as_deref().is_some_and(|name| {
+            name.is_empty() || name.contains('/') || name.len() >= libc::IFNAMSIZ
+        }) {
+            return Err("--peer-interface must be a Linux interface name".to_string());
         }
         bind_port(&options.bind)?;
         bind_port(&options.control_bind)?;
@@ -197,6 +209,14 @@ fn spawn_video_worker(options: &Options, device: &Path, brightness_fd: RawFd) ->
                 .into_iter()
                 .flatten(),
         )
+        .args(
+            options
+                .peer_interface
+                .as_deref()
+                .map(|name| ["--peer-interface", name])
+                .into_iter()
+                .flatten(),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -250,6 +270,7 @@ fn run_daemon(mut options: Options) -> io::Result<()> {
         &options.control_bind,
         &options.backlight_root,
         options.audio.clone(),
+        options.peer_interface.clone(),
     )?;
 
     let service_port = bind_port(&options.bind).map_err(io::Error::other)?;
@@ -535,6 +556,7 @@ fn usage() {
         control::DEFAULT_BACKLIGHT_ROOT
     );
     println!("  --drm-sysfs-root PATH discovery fixture/debug root (default: {DRM_SYSFS_ROOT})");
+    println!("  --peer-interface NAME accept video/control/audio clients only from IPv6 link-local peers on NAME (default: any)");
 }
 
 fn main() -> ExitCode {
@@ -575,6 +597,16 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_interface_is_optional_and_validated() {
+        assert_eq!(Options::parse_from(&[]).unwrap().peer_interface, None);
+        let options =
+            Options::parse_from(&["--peer-interface".into(), "thunderbolt0".into()]).unwrap();
+        assert_eq!(options.peer_interface.as_deref(), Some("thunderbolt0"));
+        assert!(Options::parse_from(&["--peer-interface".into(), "a/b".into()]).is_err());
+        assert!(Options::parse_from(&["--peer-interface".into(), String::new()]).is_err());
+    }
 
     #[test]
     fn options_reject_interface_paths() {
