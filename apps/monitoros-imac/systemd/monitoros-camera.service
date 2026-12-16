@@ -1,0 +1,18 @@
+[Unit]
+Description=monitorOS iMac camera bridge
+PartOf=monitoros-appliance.target
+After=systemd-udevd.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# Only needs the camera node and a TCP port: no root.
+DynamicUser=yes
+SupplementaryGroups=video
+ExecStart=/usr/lib/monitoros/imac-camera --device /dev/video0 --bind [::]:5205 --interface thunderbolt0
+# No camera yet (missing driver) or a camera error: retry quietly.
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=monitoros-camera

@@ -3,8 +3,9 @@
 set -eu
 
 app_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-daemon=${1:?usage: install.sh DAEMON WORKER}
-worker=${2:?usage: install.sh DAEMON WORKER}
+daemon=${1:?usage: install.sh DAEMON WORKER CAMERA}
+worker=${2:?usage: install.sh DAEMON WORKER CAMERA}
+camera=${3:?usage: install.sh DAEMON WORKER CAMERA}
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -48,11 +49,14 @@ if DESTDIR=relative-path sh "$app_dir/package.sh" check-install; then exit 1; fi
 
 # Even an unavailable host manager cannot affect staging.
 TEST_MANAGER_FAILURE=1 PATH="$stage/stubs:$PATH" \
-    make -C "$app_dir" install DESTDIR="$stage" DAEMON="$daemon" WORKER="$worker"
+    make -C "$app_dir" install DESTDIR="$stage" DAEMON="$daemon" WORKER="$worker" CAMERA="$camera"
 
-make -C "$app_dir" install DESTDIR="$stage" DAEMON="$daemon" WORKER="$worker"
+make -C "$app_dir" install DESTDIR="$stage" DAEMON="$daemon" WORKER="$worker" CAMERA="$camera"
 cmp "$daemon" "$stage/usr/bin/monitorosd"
 cmp "$worker" "$stage/usr/lib/monitoros/imac5k-stream"
+cmp "$camera" "$stage/usr/lib/monitoros/imac-camera"
+cmp "$app_dir/systemd/monitoros-camera.service" \
+    "$stage/usr/lib/systemd/system/monitoros-camera.service"
 cmp "$app_dir/systemd/monitorosd.service" \
     "$stage/usr/lib/systemd/system/monitorosd.service"
 cmp "$app_dir/systemd/monitoros-appliance.target" \
@@ -63,16 +67,19 @@ test "$(stat -c %a "$stage/usr/lib/systemd/system/monitorosd.service")" = 644
 test "$(stat -c %a "$stage/usr/lib/systemd/system/monitoros-appliance.target")" = 644
 "$stage/usr/bin/monitorosd" --self-test
 "$stage/usr/lib/monitoros/imac5k-stream" --self-test
+"$stage/usr/lib/monitoros/imac-camera" --self-test
 
 # Preflight failures must leave every installed artifact intact.
 for input in \
     "DAEMON=$stage/missing" \
     "WORKER=$stage/missing" \
+    "CAMERA=$stage/missing" \
+    "CAMERA_UNIT=$stage/missing" \
     "UNIT=$stage/missing" \
     "TARGET=$stage/missing"
 do
     if make -C "$app_dir" install DESTDIR="$stage" \
-        DAEMON="$daemon" WORKER="$worker" "$input"; then
+        DAEMON="$daemon" WORKER="$worker" CAMERA="$camera" "$input"; then
         echo 'FAIL: incomplete update accepted' >&2
         exit 1
     fi
@@ -88,9 +95,9 @@ done
 printf '#!/bin/sh\nexit 0\n' > "$stage/replacement"
 chmod +x "$stage/replacement"
 make -C "$app_dir" install DESTDIR="$stage" \
-    DAEMON="$stage/replacement" WORKER="$worker"
+    DAEMON="$stage/replacement" WORKER="$worker" CAMERA="$camera"
 cmp "$stage/replacement" "$stage/usr/bin/monitorosd"
-make -C "$app_dir" install DESTDIR="$stage" DAEMON="$daemon" WORKER="$worker"
+make -C "$app_dir" install DESTDIR="$stage" DAEMON="$daemon" WORKER="$worker" CAMERA="$camera"
 
 if command -v systemd-analyze >/dev/null 2>&1; then
     # Minimal dependency targets for the alternate root. The actual service
@@ -101,6 +108,7 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     done
     systemd-analyze --root="$stage" --man=no --generators=no verify \
         /usr/lib/systemd/system/monitorosd.service \
+        /usr/lib/systemd/system/monitoros-camera.service \
         /usr/lib/systemd/system/monitoros-appliance.target
 else
     echo 'systemd-analyze unavailable; skipping unit validation'
@@ -110,6 +118,8 @@ if command -v systemctl >/dev/null 2>&1; then
     test "$(systemctl --root="$stage" is-enabled monitorosd.service)" = static
 fi
 
+grep -Fqx 'Wants=monitoros-camera.service' \
+    "$stage/usr/lib/systemd/system/monitoros-appliance.target"
 grep -Fqx 'Wants=monitorosd.service' \
     "$stage/usr/lib/systemd/system/monitoros-appliance.target"
 grep -Fqx 'Conflicts=graphical.target display-manager.service' \
@@ -127,6 +137,8 @@ make -C "$app_dir" uninstall DESTDIR="$stage"
 make -C "$app_dir" uninstall DESTDIR="$stage"
 test ! -e "$stage/usr/bin/monitorosd"
 test ! -e "$stage/usr/lib/monitoros/imac5k-stream"
+test ! -e "$stage/usr/lib/monitoros/imac-camera"
+test ! -e "$stage/usr/lib/systemd/system/monitoros-camera.service"
 test ! -e "$stage/usr/lib/systemd/system/monitorosd.service"
 test ! -e "$stage/usr/lib/systemd/system/monitoros-appliance.target"
 test -f "$stage/usr/lib/monitoros/unrelated-file"
