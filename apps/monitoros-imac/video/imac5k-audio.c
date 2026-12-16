@@ -41,7 +41,10 @@ struct audio_header {
     uint32_t frame_count;
 };
 
+#define AUDIO_PCM_DEVICE_MAX 300u
+
 struct monitoros_audio_sink {
+    char pcm_device[AUDIO_PCM_DEVICE_MAX];
     int listener_fd;
     pthread_t thread;
     bool thread_started;
@@ -211,12 +214,40 @@ static int receive_exact(
     return 1;
 }
 
+int monitoros_audio_pcm_device(const char *node_name,
+                               char *out, size_t out_size)
+{
+    if (node_name == NULL) {
+        const int written = snprintf(out, out_size, "pipewire");
+        return written < 0 || (size_t)written >= out_size ? -1 : 0;
+    }
+
+    /* The name lands inside an ALSA argument string, so refuse anything
+     * that could add arguments (',' '=' '}' quotes or whitespace). */
+    const size_t length = strlen(node_name);
+    if (length == 0u || length >= 256u) {
+        return -1;
+    }
+    for (size_t i = 0u; i < length; ++i) {
+        const char c = node_name[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                        c == '-' || c == ':';
+        if (!ok) {
+            return -1;
+        }
+    }
+
+    const int written = snprintf(out, out_size, "pipewire:NODE=%s", node_name);
+    return written < 0 || (size_t)written >= out_size ? -1 : 0;
+}
+
 static int configure_pcm(
+    const char *device,
     snd_pcm_t **out_pcm,
     snd_pcm_uframes_t *out_buffer_frames,
     snd_pcm_uframes_t *out_period_frames)
 {
-    const char *device = "pipewire";
     snd_pcm_t *pcm = NULL;
     int result = snd_pcm_open(
         &pcm, device, SND_PCM_STREAM_PLAYBACK, 0);
@@ -436,7 +467,7 @@ static int play_client(
     snd_pcm_uframes_t buffer_frames = 0u;
     snd_pcm_uframes_t period_frames = 0u;
     if (configure_pcm(
-            &pcm, &buffer_frames, &period_frames) != 0) {
+            sink->pcm_device, &pcm, &buffer_frames, &period_frames) != 0) {
         return -1;
     }
 
@@ -686,7 +717,8 @@ static void *audio_thread_main(void *opaque)
     return NULL;
 }
 
-int monitoros_audio_sink_create(struct monitoros_audio_sink **out_sink)
+int monitoros_audio_sink_create(struct monitoros_audio_sink **out_sink,
+                                const char *node_name)
 {
     if (out_sink == NULL) {
         errno = EINVAL;
@@ -696,6 +728,14 @@ int monitoros_audio_sink_create(struct monitoros_audio_sink **out_sink)
     struct monitoros_audio_sink *sink =
         calloc(1u, sizeof(*sink));
     if (sink == NULL) {
+        return -1;
+    }
+
+    if (monitoros_audio_pcm_device(node_name, sink->pcm_device,
+                                   sizeof(sink->pcm_device)) != 0) {
+        fprintf(stderr, "speaker audio: invalid sink node name\n");
+        free(sink);
+        errno = EINVAL;
         return -1;
     }
 
@@ -724,8 +764,8 @@ int monitoros_audio_sink_create(struct monitoros_audio_sink **out_sink)
     printf(
         "speaker audio: listening on [::]:%u "
         "for timestamped 48 kHz stereo s16le "
-        "(PipeWire sink 48 kHz)\n",
-        AUDIO_PORT);
+        "(ALSA %s, 48 kHz)\n",
+        AUDIO_PORT, sink->pcm_device);
     fflush(stdout);
 
     *out_sink = sink;
@@ -803,6 +843,21 @@ int monitoros_audio_self_test(void)
         header.frame_count != 128u) {
         fprintf(stderr,
                 "audio self-test failed: valid block rejected\n");
+        return 1;
+    }
+
+    char device[AUDIO_PCM_DEVICE_MAX];
+    if (monitoros_audio_pcm_device(NULL, device, sizeof(device)) != 0 ||
+        strcmp(device, "pipewire") != 0 ||
+        monitoros_audio_pcm_device("alsa_output.pci-0000_00_1f.3.analog-stereo",
+                                   device, sizeof(device)) != 0 ||
+        strcmp(device,
+               "pipewire:NODE=alsa_output.pci-0000_00_1f.3.analog-stereo") != 0 ||
+        monitoros_audio_pcm_device("a,SERVER=x", device, sizeof(device)) == 0 ||
+        monitoros_audio_pcm_device("a b", device, sizeof(device)) == 0 ||
+        monitoros_audio_pcm_device("", device, sizeof(device)) == 0) {
+        fprintf(stderr,
+                "audio self-test failed: sink device name\n");
         return 1;
     }
 

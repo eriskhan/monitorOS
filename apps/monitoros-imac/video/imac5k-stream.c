@@ -2045,7 +2045,7 @@ static int self_test(void)
 static void usage(const char *program)
 {
     printf("usage: %s [--device /dev/dri/cardN] [--bind TARGET] "
-           "[--brightness-fd FD] [--self-test]\n",
+           "[--brightness-fd FD] [--audio-sink NODE] [--self-test]\n",
            program);
     puts("");
     puts("receives monitorOS 5120x2880 packed 4:2:2/yuvf updates");
@@ -2059,6 +2059,7 @@ int main(int argc, char **argv)
     const char *device = "/dev/dri/card0";
     const char *bind_address = DEFAULT_BIND;
     int brightness_fd = -1;
+    const char *audio_sink_name = NULL;
     bool run_self_test = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -2090,6 +2091,12 @@ int main(int argc, char **argv)
                 return 64;
             }
             brightness_fd = (int)parsed;
+        } else if (strcmp(argv[i], "--audio-sink") == 0) {
+            if (++i >= argc) {
+                fputs("--audio-sink requires a PipeWire node.name\n", stderr);
+                return 64;
+            }
+            audio_sink_name = argv[i];
         } else if (strcmp(argv[i], "--self-test") == 0) {
             run_self_test = true;
         } else if (strcmp(argv[i], "--help") == 0 ||
@@ -2167,7 +2174,7 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    if (monitoros_audio_sink_create(&audio_sink) != 0) {
+    if (monitoros_audio_sink_create(&audio_sink, audio_sink_name) != 0) {
         fprintf(stderr,
                 "failed to start speaker audio sink: %s\n",
                 strerror(errno));
