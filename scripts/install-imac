@@ -299,6 +299,20 @@ if ! fivek_ready || ! audio_ready; then
     git -C "$PATCH_DIR" checkout --detach --force "$PATCH_PIN" >/dev/null
     git -C "$PATCH_DIR" clean -fdq
 
+    # The pinned 5K patcher applies every .patch in linux-omarchy's PKGBUILD
+    # source list. Newer omarchy-pkgs revisions also list ipu7-*.patch, which
+    # patch the out-of-tree Intel camera driver rather than the kernel (the
+    # PKGBUILD skips them too) and abort the build on an AMD iMac. Skip them.
+    python3 - "$PATCH_DIR/scripts/patch-imac5k-amdgpu.sh" <<'PY_IPU7'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+old = "s/[[:space:]]//g' |"
+assert s.count(old) == 1, "patch-imac5k-amdgpu.sh changed upstream; update the ipu7 filter"
+p.write_text(s.replace(old, old + " grep -v '^ipu7-' |", 1))
+PY_IPU7
+
     # The upstream patcher is intentionally interactive. monitorOS is an
     # opinionated appliance installer, so make only its confirmation helper
     # honor our scoped assume-yes flag. sudo/password prompts remain real TTY
