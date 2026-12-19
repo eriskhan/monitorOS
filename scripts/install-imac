@@ -333,6 +333,21 @@ assert s.count(old_hdr) == 1 and s.count(old) == 1, "stitch-layer patch changed 
 p.write_text(s.replace(old, new, 1).replace(old_hdr, "@@ -10511,13 +11450,29 @@", 1))
 PY_LAYER
 
+    # linux-omarchy 7.2.15 already carries the VCE 3 ring align_mask fix
+    # (align_mask = 0x1f in vce_v3_0.c), so that backport reports "previously
+    # applied" and aborts the build. Its own header says to drop it then.
+    python3 - "$PATCH_DIR/scripts/patch-imac5k-amdgpu.sh" <<'PY_VCE3'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+old = ('\t"${SCRIPT_DIR}/../patches/amdgpu-vce-suspend-in-reset.patch"\n'
+       '\t"${SCRIPT_DIR}/../patches/amdgpu-vce3-ring-align-mask.patch")')
+new = '\t"${SCRIPT_DIR}/../patches/amdgpu-vce-suspend-in-reset.patch")'
+assert s.count(old) == 1, "patch-imac5k-amdgpu.sh changed upstream; update the vce3 drop"
+p.write_text(s.replace(old, new, 1))
+PY_VCE3
+
     # The upstream patcher is intentionally interactive. monitorOS is an
     # opinionated appliance installer, so make only its confirmation helper
     # honor our scoped assume-yes flag. sudo/password prompts remain real TTY
