@@ -313,6 +313,26 @@ assert s.count(old) == 1, "patch-imac5k-amdgpu.sh changed upstream; update the i
 p.write_text(s.replace(old, old + " grep -v '^ipu7-' |", 1))
 PY_IPU7
 
+    # Kernel 7.2.x has one more line (stream_update_needed = true;) than the
+    # patch's context expects in amdgpu_dm_commit_planes, so one hunk of the
+    # stitch-layer patch fails. Add that line to the hunk's context (re-port).
+    python3 - "$PATCH_DIR/patches/imac5k-stitch-layer-7.x.patch" <<'PY_LAYER'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+old_hdr = "@@ -10511,12 +11450,28 @@"
+old = ("\t\t\t\t&acrtc_state->stream->cursor_position;\n"
+       "+\n"
+       "+\t\t/* apple5k: disable the native peer cursor too on this transition. */\n"
+       "+\t\tamdgpu_dm_tiled_program_peer_cursor(acrtc_state->stream_peer,\n"
+       "+\t\t\t\t\t\t      NULL, &cursor_position);\n"
+       " \t}\n")
+new = old.replace(" \t}\n", " \t\tstream_update_needed = true;\n \t}\n")
+assert s.count(old_hdr) == 1 and s.count(old) == 1, "stitch-layer patch changed upstream; re-port by hand"
+p.write_text(s.replace(old, new, 1).replace(old_hdr, "@@ -10511,13 +11450,29 @@", 1))
+PY_LAYER
+
     # The upstream patcher is intentionally interactive. monitorOS is an
     # opinionated appliance installer, so make only its confirmation helper
     # honor our scoped assume-yes flag. sudo/password prompts remain real TTY
