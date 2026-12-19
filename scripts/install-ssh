@@ -33,8 +33,10 @@ printf '%s\n' '# managed by monitorOS install-ssh' \
     'PasswordAuthentication no' \
     'KbdInteractiveAuthentication no' \
     'PermitRootLogin no' | sudo tee "$CONF" >/dev/null
+sudo ssh-keygen -A >/dev/null
 sudo sshd -t || { sudo rm -f "$CONF"; die "sshd rejected the config; removed it"; }
-sudo sshd -T | grep -qx 'passwordauthentication no' ||
+# no pipe into grep -q: with pipefail, sshd gets SIGPIPE and the check fails
+[[ "$(sudo sshd -T)" == *$'\npasswordauthentication no'* ]] ||
     { sudo rm -f "$CONF"; die "password login is still on; removed the config"; }
 
 sudo ln -sf "$REPO/scripts/update-imac" /usr/local/bin/monitoros-update
