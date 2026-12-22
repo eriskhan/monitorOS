@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
@@ -308,6 +309,48 @@ static double audio_video_delta_ms(
     }
     return (double)((int64_t)frame_pts_nanos - (int64_t)audio_pts_nanos) /
            1000000.0;
+}
+
+static bool copy_sysfs_value(const char *from, const char *to)
+{
+    char value[32];
+    FILE *file = fopen(from, "r");
+    if (file == NULL) {
+        return false;
+    }
+    const bool have_value = fgets(value, sizeof(value), file) != NULL;
+    fclose(file);
+    if (!have_value || (file = fopen(to, "w")) == NULL) {
+        return false;
+    }
+    const bool written = fputs(value, file) >= 0;
+    return fclose(file) == 0 && written;
+}
+
+/*
+ * Between frames the CPU falls to 800 MHz and does not ramp up in time, which
+ * doubles full-frame receive time (15 -> 30 ms). Hold the clock up while a
+ * source is connected; idle cores still enter their sleep states.
+ */
+static void hold_cpu_clock(bool hold)
+{
+    glob_t policies = {0};
+    size_t updated = 0u;
+    if (glob("/sys/devices/system/cpu/cpufreq/policy*", 0, NULL,
+             &policies) == 0) {
+        for (size_t i = 0u; i < policies.gl_pathc; ++i) {
+            char from[256];
+            char to[256];
+            snprintf(from, sizeof(from), "%s/cpuinfo_%s_freq",
+                     policies.gl_pathv[i], hold ? "max" : "min");
+            snprintf(to, sizeof(to), "%s/scaling_min_freq",
+                     policies.gl_pathv[i]);
+            updated += copy_sysfs_value(from, to) ? 1u : 0u;
+        }
+    }
+    printf("CPU clock floor %s on %zu of %zu policies\n",
+           hold ? "raised" : "restored", updated, (size_t)policies.gl_pathc);
+    globfree(&policies);
 }
 
 static void timing_add(struct timing_stat *stat, double milliseconds)
@@ -2175,6 +2218,7 @@ int main(int argc, char **argv)
                 strerror(errno));
     }
 
+    hold_cpu_clock(true);
     puts("transport connected; starting dedicated receiver thread");
     fflush(stdout);
 
@@ -2344,6 +2388,7 @@ cleanup:
     }
 
     if (client_fd >= 0) {
+        hold_cpu_clock(false);
         close(client_fd);
     }
     if (listener_fd >= 0) {
