@@ -46,8 +46,6 @@
 #define FRAME_MAILBOX_SLOTS 3u
 #define DAMAGE_HISTORY_SLOTS 8u
 #define REDRAW_MAX_RECTS (FRAME_MAX_RECTS * DAMAGE_HISTORY_SLOTS)
-#define VIDEO_AUDIO_PRESENT_LEAD_NS 8000000ULL
-#define VIDEO_AUDIO_MAX_WAIT_NS 8000000ULL
 #define VIDEO_AUDIO_DROP_LATE_MS 25.0
 #define BRIGHTNESS_FINE_STEPS 64u
 #define BRIGHTNESS_SOFTWARE_FLOOR_UNIT 13u
@@ -100,8 +98,6 @@ struct stream_metrics {
     bool have_previous_frame_id;
     double first_wall_seconds;
     double last_wall_seconds;
-    struct timing_stat audio_sync_wait;
-    uint64_t audio_sync_wait_caps;
     struct timing_stat render;
     struct timing_stat flip;
     struct timing_stat total;
@@ -298,67 +294,20 @@ static double monotonic_seconds(void)
     return (double)now.tv_sec + (double)now.tv_nsec / 1000000000.0;
 }
 
-static double wait_for_audio_timeline(
+/*
+ * Positive when video is ahead of the speakers. Video is never held back for
+ * audio: the ~60 ms audio buffer is far more than a frame could usefully wait.
+ */
+static double audio_video_delta_ms(
     const struct monitoros_audio_sink *audio_sink,
-    uint64_t frame_pts_nanos,
-    double *waited_ms,
-    bool *wait_cap_reached)
+    uint64_t frame_pts_nanos)
 {
     uint64_t audio_pts_nanos = 0u;
-    const double wait_start = monotonic_seconds();
-    const double wait_deadline =
-        wait_start + (double)VIDEO_AUDIO_MAX_WAIT_NS / 1000000000.0;
-
-    *wait_cap_reached = false;
-
-    while (!stop_requested &&
-           monitoros_audio_sink_master_pts(
-               audio_sink, &audio_pts_nanos)) {
-        const uint64_t target =
-            audio_pts_nanos + VIDEO_AUDIO_PRESENT_LEAD_NS;
-        if (frame_pts_nanos <= target) {
-            break;
-        }
-
-        const double now = monotonic_seconds();
-        if (now >= wait_deadline) {
-            *wait_cap_reached = true;
-            break;
-        }
-
-        uint64_t wait_nanos = frame_pts_nanos - target;
-        const uint64_t remaining_nanos =
-            (uint64_t)((wait_deadline - now) * 1000000000.0);
-        if (wait_nanos > remaining_nanos) {
-            wait_nanos = remaining_nanos;
-        }
-        if (wait_nanos > 2000000ULL) {
-            wait_nanos = 2000000ULL;
-        }
-        if (wait_nanos < 100000ULL) {
-            wait_nanos = 100000ULL;
-        }
-
-        struct timespec delay = {
-            .tv_sec = 0,
-            .tv_nsec = (long)wait_nanos,
-        };
-        while (nanosleep(&delay, &delay) != 0 &&
-               errno == EINTR && !stop_requested) {
-        }
+    if (!monitoros_audio_sink_master_pts(audio_sink, &audio_pts_nanos)) {
+        return 0.0;
     }
-
-    *waited_ms =
-        (monotonic_seconds() - wait_start) * 1000.0;
-
-    if (monitoros_audio_sink_master_pts(
-            audio_sink, &audio_pts_nanos)) {
-        return (
-            (double)((int64_t)frame_pts_nanos -
-                     (int64_t)audio_pts_nanos)) /
-            1000000.0;
-    }
-    return 0.0;
+    return (double)((int64_t)frame_pts_nanos - (int64_t)audio_pts_nanos) /
+           1000000.0;
 }
 
 static void timing_add(struct timing_stat *stat, double milliseconds)
@@ -1908,10 +1857,6 @@ static void print_metrics(const struct stream_metrics *metrics,
            (unsigned long long)renderer->buffer_age_zero_frames,
            (unsigned long long)renderer->buffer_age_history_fallbacks,
            (unsigned long long)renderer->buffer_age_query_failures);
-    printf("A/V sync wait: mean=%.3f ms max=%.3f ms caps=%llu\n",
-           timing_mean(&metrics->audio_sync_wait),
-           metrics->audio_sync_wait.max_ms,
-           (unsigned long long)metrics->audio_sync_wait_caps);
     printf("KMS flip wait: mean=%.3f ms max=%.3f ms\n",
            timing_mean(&metrics->flip), metrics->flip.max_ms);
     printf("display-thread work: mean=%.3f ms max=%.3f ms\n",
@@ -2271,21 +2216,6 @@ int main(int argc, char **argv)
         }
 
         const double frame_start = monotonic_seconds();
-        double audio_sync_wait_ms = 0.0;
-        bool audio_sync_wait_cap = false;
-        const double audio_sync_ms =
-            wait_for_audio_timeline(
-                audio_sink,
-                slot->header.pts_nanos,
-                &audio_sync_wait_ms,
-                &audio_sync_wait_cap);
-        timing_add(
-            &metrics.audio_sync_wait,
-            audio_sync_wait_ms);
-        if (audio_sync_wait_cap) {
-            metrics.audio_sync_wait_caps += 1u;
-        }
-
         /*
          * Delta updates are stateful, so every received update must be applied
          * in order. If the display side falls behind, the bounded receiver FIFO
@@ -2307,6 +2237,8 @@ int main(int argc, char **argv)
             break;
         }
 
+        const double audio_sync_ms =
+            audio_video_delta_ms(audio_sink, slot->header.pts_nanos);
         const bool drop_late_frame =
             audio_sync_ms < -VIDEO_AUDIO_DROP_LATE_MS &&
             frame_mailbox_has_ready(&frame_mailbox);
@@ -2332,19 +2264,16 @@ int main(int argc, char **argv)
         const double total_ms =
             (frame_end - frame_start) * 1000.0;
 
-        if (audio_sync_wait_ms > 4.0 ||
-            render_ms > 25.0 ||
+        if (render_ms > 25.0 ||
             flip_ms > 25.0 ||
             total_ms > 33.0) {
             fprintf(stderr,
-                    "slow display: frame=%llu sync_wait=%.3f ms "
-                    "render=%.3f ms flip=%.3f ms total=%.3f ms%s\n",
+                    "slow display: frame=%llu "
+                    "render=%.3f ms flip=%.3f ms total=%.3f ms\n",
                     (unsigned long long)slot->header.frame_id,
-                    audio_sync_wait_ms,
                     render_ms,
                     flip_ms,
-                    total_ms,
-                    audio_sync_wait_cap ? " sync-cap" : "");
+                    total_ms);
         }
 
         metrics_record(
@@ -2363,14 +2292,13 @@ int main(int argc, char **argv)
             pthread_mutex_unlock(&frame_mailbox.mutex);
 
             printf("visible frames=%llu received=%llu queued=%zu "
-                   "recv=%.2fms sync_wait=%.2fms render=%.2fms "
+                   "recv=%.2fms render=%.2fms "
                    "flip=%.2fms total=%.2fms "
                    "av_delta=%+.2fms audio_buffer_error=%+.2fms\n",
                    (unsigned long long)metrics.frames,
                    (unsigned long long)received_frames,
                    queued_updates,
                    timing_mean(&receive_stat),
-                   timing_mean(&metrics.audio_sync_wait),
                    timing_mean(&metrics.render),
                    timing_mean(&metrics.flip),
                    timing_mean(&metrics.total),
