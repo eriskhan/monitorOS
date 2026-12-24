@@ -55,6 +55,6 @@ cat <<DONE
       HostName monitoros-imac.local
       User $USER
 
-  Then double-click "scripts/Update iMac.command" in the fork on the Mac.
+  Then double-click "scripts/Update iMac.command" in the clone on the Mac.
 
 DONE

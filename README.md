@@ -28,15 +28,6 @@
 
 ---
 
-> [!NOTE]
-> **Personal fork.** This is Max Blaauw's personal fork of
-> [eriskhan/monitorOS](https://github.com/eriskhan/monitorOS) by Eriskhan
-> Geshaev, MIT licensed. It adds a headphone jack output, the iMac camera as a
-> Mac webcam, USB sharing through VirtualHere, and link-scoped listeners. It is
-> for personal use, not distributed, and much of it is not yet tested on real
-> hardware: see [Fork additions](#fork-additions) and
-> [Unverified](#unverified).
-
 **monitorOS** turns a **2017 27-inch Retina 5K iMac (iMac18,3)** into a
 cable-connected external display for a modern Mac.
 
@@ -58,6 +49,8 @@ monitorOS provides:
 - automatic discovery and reconnect through **Bonjour**;
 - native-style **macOS brightness controls**, including fine adjustment;
 - an **iMac Speakers** macOS audio output with volume and mute controls;
+- a **menu bar item** showing the connected iMac, link stats and Mac memory
+  pressure;
 - a dedicated appliance boot mode while preserving regular Omarchy for
   recovery and development.
 
@@ -259,34 +252,27 @@ From there:
 
 Connection and reconnection are automatic during normal operation.
 
-## Fork additions
+## Optional features
 
-### Installing this fork on the iMac
+### Installing from a clone
 
-The one-line installer above downloads the upstream release, which does not
-contain these additions. Install from a clone of this fork instead:
+The one-line installer above downloads the latest release. To run the current
+source instead, install from a clone on the iMac:
 
 ```sh
-git clone https://github.com/maxtech20/monitorOS.git
+git clone https://github.com/eriskhan/monitorOS.git
 cd monitorOS
 ./scripts/install-imac
 ```
 
 To update later, from the same folder: `./scripts/update-imac` (pulls the
-fork, re-runs the installer, offers a reboot if the kernel changed).
+repository, re-runs the installer, offers a reboot if the kernel changed).
 
 To update from the Mac instead, run `./scripts/install-ssh` on the iMac once
 (SSH with the Mac's key only, Thunderbolt link-local only), add the
 `Host imac` block it prints to `~/.ssh/config` on the Mac, then double-click
-`scripts/Update iMac.command` in the fork on the Mac. Use a Mac with its own
+`scripts/Update iMac.command` in the clone on the Mac. Use a Mac with its own
 screen: the iMac display goes dark while monitorOS restarts.
-
-### Build fixes to v0.1.1
-
-Upstream v0.1.1 does not build its iMac video worker
-([eriskhan/monitorOS#1](https://github.com/eriskhan/monitorOS/issues/1)):
-`imac5k-stream.c` calls six functions it never defines. This fork adds them
-(EGL buffer-age damage repair and the self-test), plus fixes for stale tests.
 
 ### Headphone jack
 
@@ -396,15 +382,14 @@ When ufw is active, the installer also allows these ports only on
 `thunderbolt0`. If ufw is not active, VirtualHere's port 7575 is reachable on
 every interface, since interface binding is a paid VirtualHere feature.
 
-The boot changes are unchanged from upstream: new services hang off
+The boot changes are unaffected: new services hang off
 `monitoros-appliance.target` only, so the normal Omarchy entry stays a clean
 recovery path.
 
 ### Unverified
 
-Built and unit tested, **not yet tested on the iMac or with real devices**:
+Built and unit tested, **not yet fully confirmed with real devices**:
 
-- the v0.1.1 build fixes, including the reconstructed damage-repair rendering;
 - headphone jack detection and route switching on the patched CS8409 driver,
   and whether headphones are one route or a separate sink;
 - whether the iMac camera exists as a V4L2 device at all (likely needs
@@ -414,7 +399,6 @@ Built and unit tested, **not yet tested on the iMac or with real devices**:
 - `vhusbd` in the foreground under `Type=simple` (VirtualHere documents `-b`
   with `Type=forking`), Mac client approval prompts, and the Elgato app
   driving the Stream Deck (key images, plugins) through VirtualHere;
-- the link-local peer filter with the real Mac over Thunderbolt;
 - the SMB share showing up in the Finder sidebar via monitorosd's Bonjour,
   and Samba's `fe80::/10` host rule on the real link.
 

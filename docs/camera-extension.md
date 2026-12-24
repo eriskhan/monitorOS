@@ -1,6 +1,6 @@
 # Path A: native virtual camera (CoreMediaIO Camera Extension)
 
-Status: **blocked** for this fork without a paid Apple Developer Program
+Status: **blocked** without a paid Apple Developer Program
 membership. Path B (`apps/camera-receiver-macos` plus OBS Virtual Camera) is
 the supported route.
 
