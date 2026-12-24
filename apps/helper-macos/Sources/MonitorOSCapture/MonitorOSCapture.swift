@@ -585,6 +585,60 @@ struct MonitorOSTransportEndpoint: Equatable {
     }
 }
 
+public struct MonitorOSLatencyWindow: Sendable, Equatable {
+    public internal(set) var sentFrames = 0
+    public internal(set) var sentBytes = 0
+    /// How far past its scheduled display time macOS delivered a frame.
+    /// Frames normally arrive before that time, which counts as zero.
+    public internal(set) var worstLateMs = 0.0
+    /// monitorOS's own share: from delivery until the last byte was sent.
+    public internal(set) var worstWorkMs = 0.0
+    public internal(set) var totalWorkMs = 0.0
+}
+
+final class MonitorOSLatencyMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var window = MonitorOSLatencyWindow()
+
+    // DispatchTime and the CoreMedia host clock share mach_absolute_time.
+    private static func elapsedMs(_ from: UInt64, _ now: UInt64) -> Double {
+        now < from ? 0 : Double(now - from) / 1_000_000
+    }
+
+    func delivered(ptsNanos: UInt64, now: UInt64) {
+        // A zero PTS means the frame had no usable timestamp.
+        guard ptsNanos != 0 else {
+            return
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        window.worstLateMs = max(
+            window.worstLateMs, Self.elapsedMs(ptsNanos, now)
+        )
+    }
+
+    func sent(
+        deliveredNanos: UInt64,
+        bytes: Int,
+        now: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) {
+        let work = Self.elapsedMs(deliveredNanos, now)
+        lock.lock()
+        defer { lock.unlock() }
+        window.sentFrames += 1
+        window.sentBytes += bytes
+        window.worstWorkMs = max(window.worstWorkMs, work)
+        window.totalWorkMs += work
+    }
+
+    func take() -> MonitorOSLatencyWindow {
+        lock.lock()
+        defer { lock.unlock() }
+        defer { window = MonitorOSLatencyWindow() }
+        return window
+    }
+}
+
 private final class TcpFrameSender: @unchecked Sendable {
     private static let magic = Array("MOS5K002".utf8)
     private static let headerSize = 64
@@ -592,6 +646,7 @@ private final class TcpFrameSender: @unchecked Sendable {
 
     private var socketFD: Int32
     private let yuv422Converter: YUV422Converter
+    let latency = MonitorOSLatencyMeter()
     // Deltas only: one staging buffer is packed while the other is on the wire, so the next
     // frame converts during the current send.
     private let staging: [UnsafeMutableRawPointer]
@@ -837,12 +892,14 @@ private final class TcpFrameSender: @unchecked Sendable {
         pixelBuffer: CVPixelBuffer,
         frameID: UInt64,
         ptsNanos: UInt64,
+        deliveredNanos: UInt64,
         decision: MonitorOSDamageDecision
     ) throws -> FrameSendOutcome {
         try sendYUV422(
             pixelBuffer: pixelBuffer,
             frameID: frameID,
             ptsNanos: ptsNanos,
+            deliveredNanos: deliveredNanos,
             decision: decision
         )
     }
@@ -851,6 +908,7 @@ private final class TcpFrameSender: @unchecked Sendable {
         pixelBuffer: CVPixelBuffer,
         frameID: UInt64,
         ptsNanos: UInt64,
+        deliveredNanos: UInt64,
         decision: MonitorOSDamageDecision
     ) throws -> FrameSendOutcome {
         guard CVPixelBufferGetPixelFormatType(pixelBuffer)
@@ -918,7 +976,8 @@ private final class TcpFrameSender: @unchecked Sendable {
                 prefix: header,
                 payload: converted.base,
                 payloadBytes: YUV422Converter.byteCount,
-                frameID: frameID
+                frameID: frameID,
+                deliveredNanos: deliveredNanos
             )
             try converter.commitReference(damage: conversionDamage)
             try converter.swapOutputBuffers()
@@ -1011,7 +1070,8 @@ private final class TcpFrameSender: @unchecked Sendable {
                 prefix: header + descriptors,
                 payload: deltaStorage,
                 payloadBytes: payloadBytes,
-                frameID: frameID
+                frameID: frameID,
+                deliveredNanos: deliveredNanos
             )
             stagingIndex = 1 - stagingIndex
             try converter.commitReference(damage: conversionDamage)
@@ -1085,7 +1145,8 @@ private final class TcpFrameSender: @unchecked Sendable {
         prefix: [UInt8],
         payload: UnsafeRawPointer,
         payloadBytes: Int,
-        frameID: UInt64
+        frameID: UInt64,
+        deliveredNanos: UInt64
     ) throws -> Double {
         let waitStart = DispatchTime.now().uptimeNanoseconds
         inFlight.wait()
@@ -1099,6 +1160,10 @@ private final class TcpFrameSender: @unchecked Sendable {
                 let start = DispatchTime.now().uptimeNanoseconds
                 try sendBytes(prefix)
                 try sendAll(payload, count: payloadBytes)
+                latency.sent(
+                    deliveredNanos: deliveredNanos,
+                    bytes: prefix.count + payloadBytes
+                )
                 let seconds = Double(
                     DispatchTime.now().uptimeNanoseconds - start
                 ) / 1_000_000_000
@@ -1190,6 +1255,7 @@ private final class TcpFrameSender: @unchecked Sendable {
 private struct PendingTransportFrame {
     let pixelBuffer: CVPixelBuffer
     let ptsNanos: UInt64
+    let deliveredNanos: UInt64
     let decision: MonitorOSDamageDecision
 
     var damage: MonitorOSPendingDamage {
@@ -1250,6 +1316,8 @@ public final class MonitorOSAsyncFrameTransport: @unchecked Sendable {
         damageRects: [CGRect]? = nil
     ) {
         var shouldSchedule = false
+        let deliveredNanos = DispatchTime.now().uptimeNanoseconds
+        sender.latency.delivered(ptsNanos: ptsNanos, now: deliveredNanos)
 
         lock.lock()
         if transportError == nil {
@@ -1285,6 +1353,7 @@ public final class MonitorOSAsyncFrameTransport: @unchecked Sendable {
                 self.pendingFrame = PendingTransportFrame(
                     pixelBuffer: pixelBuffer,
                     ptsNanos: ptsNanos,
+                    deliveredNanos: deliveredNanos,
                     decision: monitorOSMergeDamageDecision(
                         pendingFrame.decision,
                         incomingDecision
@@ -1294,6 +1363,7 @@ public final class MonitorOSAsyncFrameTransport: @unchecked Sendable {
                 pendingFrame = PendingTransportFrame(
                     pixelBuffer: pixelBuffer,
                     ptsNanos: ptsNanos,
+                    deliveredNanos: deliveredNanos,
                     decision: incomingDecision
                 )
             }
@@ -1316,6 +1386,11 @@ public final class MonitorOSAsyncFrameTransport: @unchecked Sendable {
         worker.sync {}
         sender.waitUntilSent()
         return snapshot()
+    }
+
+    /// Latency since the previous call.
+    public func takeLatency() -> MonitorOSLatencyWindow {
+        sender.latency.take()
     }
 
     public func snapshot() -> MonitorOSTransportSnapshot {
@@ -1355,6 +1430,7 @@ public final class MonitorOSAsyncFrameTransport: @unchecked Sendable {
                     pixelBuffer: frame.pixelBuffer,
                     frameID: frameID,
                     ptsNanos: frame.ptsNanos,
+                    deliveredNanos: frame.deliveredNanos,
                     decision: frame.decision
                 )
 

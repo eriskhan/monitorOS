@@ -6,6 +6,7 @@ import MonitorOSCapture
 
 struct MonitorOSSinkDiscoverySnapshot: Sendable {
     let target: String?
+    let name: String?
     let serviceCount: Int
     let error: String?
     let generation: UInt64
@@ -96,6 +97,7 @@ final class MonitorOSSinkDiscovery: @unchecked Sendable {
         defer { condition.unlock() }
         return MonitorOSSinkDiscoverySnapshot(
             target: target,
+            name: activeService?.name,
             serviceCount: serviceCount,
             error: error,
             generation: generation
@@ -116,6 +118,7 @@ final class MonitorOSSinkDiscovery: @unchecked Sendable {
         }
         let snapshot = MonitorOSSinkDiscoverySnapshot(
             target: target,
+            name: activeService?.name,
             serviceCount: serviceCount,
             error: error,
             generation: generation

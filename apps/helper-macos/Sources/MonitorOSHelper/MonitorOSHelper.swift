@@ -437,9 +437,84 @@ private final class HelperDisplayController {
     }
 }
 
+/// Publishes link stats once a second for the controller's menu bar item,
+/// which treats a missing or old file as "not connected".
+private final class StatusFile {
+    // Keep the keys in sync with LinkStatus in MonitorOSController.swift.
+    private struct Status: Encodable {
+        let name: String
+        let connectedSince: Double
+        let framesPerSecond: Double
+        let megabitsPerSecond: Double
+        let latencyMs: Double
+        let worstLatencyMs: Double
+        let worstMacLateMs: Double
+    }
+
+    private static let url = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(
+            "Library/Application Support/monitorOS/status.json"
+        )
+    private let name: String
+    private let connectedSince = Date().timeIntervalSince1970
+    private var lastUpdate = DispatchTime.now().uptimeNanoseconds
+    private var lastMinute: [MonitorOSLatencyWindow] = []
+
+    init(name: String) {
+        self.name = name
+        try? FileManager.default.createDirectory(
+            at: Self.url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+    }
+
+    func updateIfDue(_ transport: MonitorOSAsyncFrameTransport) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let seconds = Double(now - lastUpdate) / 1_000_000_000
+        guard seconds >= 1 else {
+            return
+        }
+        lastUpdate = now
+
+        let window = transport.takeLatency()
+        lastMinute = lastMinute.suffix(59) + [window]
+        if max(window.worstWorkMs, window.worstLateMs) > 50 {
+            fputs(
+                String(
+                    format: "slow second: frames=%d worst: " +
+                        "macOS-late=%.1fms monitorOS=%.1fms\n",
+                    window.sentFrames,
+                    window.worstLateMs,
+                    window.worstWorkMs
+                ),
+                stderr
+            )
+        }
+
+        let status = Status(
+            name: name,
+            connectedSince: connectedSince,
+            framesPerSecond: Double(window.sentFrames) / seconds,
+            megabitsPerSecond:
+                Double(window.sentBytes) * 8 / seconds / 1_000_000,
+            latencyMs: window.sentFrames > 0
+                ? window.totalWorkMs / Double(window.sentFrames)
+                : 0,
+            worstLatencyMs: lastMinute.map(\.worstWorkMs).max() ?? 0,
+            worstMacLateMs: lastMinute.map(\.worstLateMs).max() ?? 0
+        )
+        try? JSONEncoder().encode(status).write(to: Self.url, options: .atomic)
+    }
+
+    func remove() {
+        try? FileManager.default.removeItem(at: Self.url)
+    }
+}
+
 @MainActor
 private func runSession(
     target: String,
+    name: String,
     displayController: HelperDisplayController
 ) async throws {
     let display = try await displayController.displayForSession()
@@ -497,7 +572,10 @@ private func runSession(
     configuration.height = 2880
     configuration.pixelFormat = kCVPixelFormatType_32BGRA
     configuration.minimumFrameInterval = CMTime(value: 1, timescale: 120)
-    configuration.queueDepth = 3
+    // The transport can hold two surfaces (converting and pending) and a third
+    // is being delivered; with only 3, macOS has none left to draw into
+    // exactly when a frame is large. Each one costs about 59 MB.
+    configuration.queueDepth = 4
     configuration.showsCursor = true
     configuration.capturesAudio = false
 
@@ -523,6 +601,11 @@ private func runSession(
         "monitorOS Helper: streaming packed 4:2:2/yuvf with cursor enabled"
     )
 
+    let statusFile = StatusFile(name: name)
+    defer {
+        statusFile.remove()
+    }
+
     var sessionEndReason: String?
     while transport.error == nil {
         if let streamError = streamDelegate.error {
@@ -533,6 +616,7 @@ private func runSession(
             sessionEndReason = "virtual display terminated by WindowServer"
             break
         }
+        statusFile.updateIfDue(transport)
         try await Task.sleep(for: .milliseconds(250))
     }
 
@@ -799,6 +883,7 @@ struct MonitorOSHelper {
             do {
                 try await runSession(
                     target: target,
+                    name: snapshot.name ?? "iMac",
                     displayController: displayController
                 )
             } catch {

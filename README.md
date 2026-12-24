@@ -49,6 +49,8 @@ monitorOS provides:
 - automatic discovery and reconnect through **Bonjour**;
 - native-style **macOS brightness controls**, including fine adjustment;
 - an **iMac Speakers** macOS audio output with volume and mute controls;
+- a **menu bar item** showing the connected iMac, link stats and Mac memory
+  pressure;
 - a dedicated appliance boot mode while preserving regular Omarchy for
   recovery and development.
 

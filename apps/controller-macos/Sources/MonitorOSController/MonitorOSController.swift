@@ -27,6 +27,7 @@ private struct ControllerPaths {
     let helperLogURL: URL
     let observationDirectory: URL
     let analyticsChoiceURL: URL
+    let statusURL: URL
 
     static func currentUser() -> ControllerPaths {
         let fm = FileManager.default
@@ -53,7 +54,8 @@ private struct ControllerPaths {
                 ".monitoros-observation",
                 isDirectory: true
             ),
-            analyticsChoiceURL: support.appendingPathComponent("analytics-choice.txt")
+            analyticsChoiceURL: support.appendingPathComponent("analytics-choice.txt"),
+            statusURL: support.appendingPathComponent("status.json")
         )
     }
 }
@@ -125,7 +127,48 @@ private func performManagementAction(_ action: ManagementAction) throws {
     }
 }
 
-private final class ControllerDelegate: NSObject, NSApplicationDelegate {
+/// Written once a second by the helper (StatusFile in MonitorOSHelper.swift).
+private struct LinkStatus: Decodable {
+    let name: String
+    let connectedSince: Double
+    let framesPerSecond: Double
+    let megabitsPerSecond: Double
+    let latencyMs: Double
+    let worstLatencyMs: Double
+    let worstMacLateMs: Double
+
+    static func read(from url: URL) -> LinkStatus? {
+        guard let data = try? Data(contentsOf: url),
+              let modified = try? FileManager.default.attributesOfItem(
+                  atPath: url.path
+              )[.modificationDate] as? Date,
+              Date().timeIntervalSince(modified) < 5 else {
+            return nil
+        }
+        return try? JSONDecoder().decode(LinkStatus.self, from: data)
+    }
+}
+
+private func memoryLine() -> String {
+    var swap = xsw_usage()
+    var swapSize = MemoryLayout<xsw_usage>.size
+    var pressure: Int32 = 1
+    var pressureSize = MemoryLayout<Int32>.size
+    guard sysctlbyname("vm.swapusage", &swap, &swapSize, nil, 0) == 0,
+          sysctlbyname(
+              "kern.memorystatus_vm_pressure_level",
+              &pressure, &pressureSize, nil, 0
+          ) == 0 else {
+        return "Mac memory: unknown"
+    }
+    let level = pressure >= 4 ? "critical" : pressure >= 2 ? "high" : "normal"
+    return String(
+        format: "Mac memory pressure: %@ (%.1f GB swapped)",
+        level, Double(swap.xsu_used) / 1_073_741_824
+    )
+}
+
+private final class ControllerDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let paths = ControllerPaths.currentUser()
     private var helperProcess: Process?
     private var helperLogHandle: FileHandle?
@@ -134,6 +177,7 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
     private var requestedPermission = false
     private var showedPermissionHelp = false
     private var terminating = false
+    private var statusItem: NSStatusItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -151,6 +195,7 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
         }
 
         log("controller started")
+        addStatusItem()
 
         do {
             try performManagementAction(.register)
@@ -174,6 +219,63 @@ private final class ControllerDelegate: NSObject, NSApplicationDelegate {
         }
         helperLogHandle?.closeFile()
         helperLogHandle = nil
+    }
+
+    // The icon stays static on purpose: a live readout in the menu bar would
+    // redraw the captured display and create the frames it is counting.
+    private func addStatusItem() {
+        let item = NSStatusBar.system.statusItem(
+            withLength: NSStatusItem.squareLength
+        )
+        item.button?.image = NSImage(
+            systemSymbolName: "display",
+            accessibilityDescription: "monitorOS"
+        )
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+        statusItem = item
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        for line in statusLines() {
+            menu.addItem(withTitle: line, action: nil, keyEquivalent: "")
+        }
+        menu.addItem(.separator())
+        menu.addItem(
+            withTitle: "Quit monitorOS",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+    }
+
+    private func statusLines() -> [String] {
+        guard let status = LinkStatus.read(from: paths.statusURL) else {
+            return ["No iMac connected", memoryLine()]
+        }
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.day, .hour, .minute]
+        formatter.unitsStyle = .abbreviated
+        let uptime = formatter.string(
+            from: max(0, Date().timeIntervalSince1970 - status.connectedSince)
+        ) ?? "0m"
+        return [
+            "Connected to \(status.name) for \(uptime)",
+            String(
+                format: "%.0f screen updates/s (0 when nothing moves), %.0f Mb/s",
+                status.framesPerSecond, status.megabitsPerSecond
+            ),
+            String(
+                format: "monitorOS delay: %.1f ms (worst in last minute: %.0f ms)",
+                status.latencyMs, status.worstLatencyMs
+            ),
+            String(
+                format: "macOS frames late: up to %.0f ms in last minute",
+                status.worstMacLateMs
+            ),
+            memoryLine(),
+        ]
     }
 
     private func configureAnalyticsIfNeeded() {
