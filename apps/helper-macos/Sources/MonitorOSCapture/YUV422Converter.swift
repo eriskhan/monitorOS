@@ -748,6 +748,7 @@ final class YUV422Converter: @unchecked Sendable {
             commandBuffer.waitUntilCompleted()
         }
         let end = DispatchTime.now().uptimeNanoseconds
+        recordLatencySplit(commandBuffer, wallNanos: end - start)
 
         guard commandBuffer.status == .completed else {
             let detail = commandBuffer.error.map {
@@ -762,6 +763,31 @@ final class YUV422Converter: @unchecked Sendable {
             UnsafeRawPointer(outputBuffer.contents()),
             Double(end - start) / 1_000_000_000
         )
+    }
+
+    // Latency probe: splits the commit->completed wall time into GPU queue
+    // wait (commit until the GPU starts) and kernel execution (GPU start to
+    // end), logged as a mean every 120 frames. Diagnostic only.
+    private var splitFrames = 0
+    private var splitWall = 0.0
+    private var splitQueue = 0.0
+    private var splitExec = 0.0
+
+    private func recordLatencySplit(_ cb: MTLCommandBuffer, wallNanos: UInt64) {
+        splitFrames += 1
+        splitWall += Double(wallNanos) / 1e6
+        splitExec += (cb.gpuEndTime - cb.gpuStartTime) * 1000
+        splitQueue += max(0, Double(wallNanos) / 1e6
+            - (cb.gpuEndTime - cb.gpuStartTime) * 1000)
+        if splitFrames == 120 {
+            let n = Double(splitFrames)
+            fputs(String(
+                format: "convert latency split: wall=%.2fms gpu-exec=%.2fms " +
+                    "wait-before-gpu+completion=%.2fms (mean of %d)\n",
+                splitWall / n, splitExec / n, splitQueue / n, splitFrames
+            ), stderr)
+            splitFrames = 0; splitWall = 0; splitQueue = 0; splitExec = 0
+        }
     }
 
     func commitReference(
