@@ -704,6 +704,24 @@ final class MonitorOSCaptureTests: XCTestCase {
         }
     }
 
+    func testLatencyMeterSeparatesDeliveryFromSendAndResets() {
+        let meter = MonitorOSLatencyMeter()
+        meter.delivered(ptsNanos: 1_000_000, now: 5_000_000)
+        meter.sent(deliveredNanos: 1_000_000, bytes: 10, now: 21_000_000)
+        meter.sent(deliveredNanos: 11_000_000, bytes: 5, now: 21_000_000)
+        // Missing timestamps and early frames must not count as late.
+        meter.delivered(ptsNanos: 0, now: 90_000_000)
+        meter.delivered(ptsNanos: 91_000_000, now: 90_000_000)
+
+        let window = meter.take()
+        XCTAssertEqual(window.sentFrames, 2)
+        XCTAssertEqual(window.sentBytes, 15)
+        XCTAssertEqual(window.worstLateMs, 4, accuracy: 0.001)
+        XCTAssertEqual(window.worstWorkMs, 20, accuracy: 0.001)
+        XCTAssertEqual(window.totalWorkMs, 30, accuracy: 0.001)
+        XCTAssertEqual(meter.take(), MonitorOSLatencyWindow())
+    }
+
     /// Overlapped sends must keep every frame intact and in order.
     func testOverlappedSendsDeliverFramesIntactAndInOrder() throws {
         let listener = socket(AF_INET6, SOCK_STREAM, 0)
