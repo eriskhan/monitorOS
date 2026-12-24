@@ -704,4 +704,91 @@ final class MonitorOSCaptureTests: XCTestCase {
         }
     }
 
+    /// Overlapped sends must keep every frame intact and in order.
+    func testOverlappedSendsDeliverFramesIntactAndInOrder() throws {
+        let listener = socket(AF_INET6, SOCK_STREAM, 0)
+        defer { close(listener) }
+        var address = sockaddr_in6()
+        address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        address.sin6_family = sa_family_t(AF_INET6)
+        address.sin6_addr = in6addr_loopback
+        var length = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                XCTAssertEqual(Darwin.bind(listener, $0, length), 0)
+                XCTAssertEqual(listen(listener, 1), 0)
+                XCTAssertEqual(getsockname(listener, $0, &length), 0)
+            }
+        }
+        let port = UInt16(bigEndian: address.sin6_port)
+        let transport = try MonitorOSAsyncFrameTransport(
+            target: "[::1]:\(port)"
+        )
+        let client = accept(listener, nil, nil)
+        defer { close(client) }
+
+        func receive(_ count: Int) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: count)
+            var offset = 0
+            while offset < count {
+                let received = bytes.withUnsafeMutableBytes {
+                    recv(client, $0.baseAddress! + offset, count - offset, 0)
+                }
+                guard received > 0 else { break }
+                offset += received
+            }
+            XCTAssertEqual(offset, count)
+            return bytes
+        }
+
+        // The last frame reports only its top 90% as damaged; its bottom rows
+        // must survive from the previous frame across the buffer swap.
+        let grays: [UInt8] = [10, 60, 110, 160, 210]
+        let keptRow = 2592
+        for (index, gray) in grays.enumerated() {
+            var buffer: CVPixelBuffer?
+            CVPixelBufferCreate(
+                nil, 5120, 2880, kCVPixelFormatType_32BGRA,
+                [kCVPixelBufferMetalCompatibilityKey: true,
+                 kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+                    as CFDictionary,
+                &buffer
+            )
+            let pixels = try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixels, [])
+            memset(
+                CVPixelBufferGetBaseAddress(pixels)!, Int32(gray),
+                CVPixelBufferGetBytesPerRow(pixels) * 2880
+            )
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+            transport.submit(
+                pixelBuffer: pixels, ptsNanos: UInt64(index),
+                damageRects: index < grays.count - 1
+                    ? nil
+                    : [CGRect(x: 0, y: 0, width: 5120, height: keptRow)]
+            )
+            // Do not read yet: let frames overlap, but never be coalesced.
+            if index > 0 {
+                verify(index - 1)
+            }
+            usleep(100_000)
+        }
+        verify(grays.count - 1)
+        XCTAssertNil(transport.finish().error)
+
+        func verify(_ index: Int) {
+            let header = receive(64)
+            XCTAssertEqual(Int(header[19]), index)
+            let payload = receive(YUV422Converter.byteCount)
+            for offset in [0, payload.count / 2] {
+                XCTAssertEqual(
+                    Int(payload[offset]), Int(grays[index]), accuracy: 1
+                )
+            }
+            let bottom = index < grays.count - 1 ? index : index - 1
+            XCTAssertEqual(
+                Int(payload[payload.count - 4]), Int(grays[bottom]), accuracy: 1
+            )
+        }
+    }
 }

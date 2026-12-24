@@ -381,7 +381,8 @@ final class YUV422Converter: @unchecked Sendable {
     private let pipeline: MTLComputePipelineState
     private let diffPipeline: MTLComputePipelineState
     private let referenceCopyPipeline: MTLComputePipelineState
-    private let outputBuffer: MTLBuffer
+    private var outputBuffer: MTLBuffer
+    private var spareOutputBuffer: MTLBuffer
     private let referenceBuffer: MTLBuffer
     private let tileMetricsBuffer: MTLBuffer
     private let textureCache: CVMetalTextureCache
@@ -466,6 +467,9 @@ final class YUV422Converter: @unchecked Sendable {
         guard let outputBuffer = device.makeBuffer(
             length: Self.byteCount,
             options: .storageModeShared
+        ), let spareOutputBuffer = device.makeBuffer(
+            length: Self.byteCount,
+            options: .storageModeShared
         ) else {
             throw MonitorOSCaptureError(
                 "failed to allocate shared Metal 4:2:2 output buffer"
@@ -519,6 +523,7 @@ final class YUV422Converter: @unchecked Sendable {
         self.diffPipeline = diffPipeline
         self.referenceCopyPipeline = referenceCopyPipeline
         self.outputBuffer = outputBuffer
+        self.spareOutputBuffer = spareOutputBuffer
         self.referenceBuffer = referenceBuffer
         self.tileMetricsBuffer = tileMetricsBuffer
         self.textureCache = textureCache
@@ -800,6 +805,28 @@ final class YUV422Converter: @unchecked Sendable {
         encoder.endEncoding()
         commandBuffer.commit()
         referenceReady = true
+    }
+
+    /// Lets a full frame be sent straight from its output buffer: later
+    /// conversions move to the spare, which the GPU first brings up to date.
+    /// Call only once the spare is no longer being sent.
+    func swapOutputBuffers() throws {
+        guard let commandBuffer = commandQueue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeBlitCommandEncoder() else {
+            throw MonitorOSCaptureError(
+                "failed to create Metal output-swap command buffer/encoder"
+            )
+        }
+        encoder.copy(
+            from: outputBuffer,
+            sourceOffset: 0,
+            to: spareOutputBuffer,
+            destinationOffset: 0,
+            size: Self.byteCount
+        )
+        encoder.endEncoding()
+        commandBuffer.commit()
+        swap(&outputBuffer, &spareOutputBuffer)
     }
 
     private func damageRegions(
