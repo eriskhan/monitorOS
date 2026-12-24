@@ -381,7 +381,8 @@ final class YUV422Converter: @unchecked Sendable {
     private let pipeline: MTLComputePipelineState
     private let diffPipeline: MTLComputePipelineState
     private let referenceCopyPipeline: MTLComputePipelineState
-    private let outputBuffer: MTLBuffer
+    private var outputBuffer: MTLBuffer
+    private var spareOutputBuffer: MTLBuffer
     private let referenceBuffer: MTLBuffer
     private let tileMetricsBuffer: MTLBuffer
     private let textureCache: CVMetalTextureCache
@@ -466,6 +467,9 @@ final class YUV422Converter: @unchecked Sendable {
         guard let outputBuffer = device.makeBuffer(
             length: Self.byteCount,
             options: .storageModeShared
+        ), let spareOutputBuffer = device.makeBuffer(
+            length: Self.byteCount,
+            options: .storageModeShared
         ) else {
             throw MonitorOSCaptureError(
                 "failed to allocate shared Metal 4:2:2 output buffer"
@@ -519,6 +523,7 @@ final class YUV422Converter: @unchecked Sendable {
         self.diffPipeline = diffPipeline
         self.referenceCopyPipeline = referenceCopyPipeline
         self.outputBuffer = outputBuffer
+        self.spareOutputBuffer = spareOutputBuffer
         self.referenceBuffer = referenceBuffer
         self.tileMetricsBuffer = tileMetricsBuffer
         self.textureCache = textureCache
@@ -743,6 +748,7 @@ final class YUV422Converter: @unchecked Sendable {
             commandBuffer.waitUntilCompleted()
         }
         let end = DispatchTime.now().uptimeNanoseconds
+        recordLatencySplit(commandBuffer, wallNanos: end - start)
 
         guard commandBuffer.status == .completed else {
             let detail = commandBuffer.error.map {
@@ -757,6 +763,31 @@ final class YUV422Converter: @unchecked Sendable {
             UnsafeRawPointer(outputBuffer.contents()),
             Double(end - start) / 1_000_000_000
         )
+    }
+
+    // Latency probe: splits the commit->completed wall time into GPU queue
+    // wait (commit until the GPU starts) and kernel execution (GPU start to
+    // end), logged as a mean every 120 frames. Diagnostic only.
+    private var splitFrames = 0
+    private var splitWall = 0.0
+    private var splitQueue = 0.0
+    private var splitExec = 0.0
+
+    private func recordLatencySplit(_ cb: MTLCommandBuffer, wallNanos: UInt64) {
+        splitFrames += 1
+        splitWall += Double(wallNanos) / 1e6
+        splitExec += (cb.gpuEndTime - cb.gpuStartTime) * 1000
+        splitQueue += max(0, Double(wallNanos) / 1e6
+            - (cb.gpuEndTime - cb.gpuStartTime) * 1000)
+        if splitFrames == 120 {
+            let n = Double(splitFrames)
+            fputs(String(
+                format: "convert latency split: wall=%.2fms gpu-exec=%.2fms " +
+                    "wait-before-gpu+completion=%.2fms (mean of %d)\n",
+                splitWall / n, splitExec / n, splitQueue / n, splitFrames
+            ), stderr)
+            splitFrames = 0; splitWall = 0; splitQueue = 0; splitExec = 0
+        }
     }
 
     func commitReference(
@@ -800,6 +831,28 @@ final class YUV422Converter: @unchecked Sendable {
         encoder.endEncoding()
         commandBuffer.commit()
         referenceReady = true
+    }
+
+    /// Lets a full frame be sent straight from its output buffer: later
+    /// conversions move to the spare, which the GPU first brings up to date.
+    /// Call only once the spare is no longer being sent.
+    func swapOutputBuffers() throws {
+        guard let commandBuffer = commandQueue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeBlitCommandEncoder() else {
+            throw MonitorOSCaptureError(
+                "failed to create Metal output-swap command buffer/encoder"
+            )
+        }
+        encoder.copy(
+            from: outputBuffer,
+            sourceOffset: 0,
+            to: spareOutputBuffer,
+            destinationOffset: 0,
+            size: Self.byteCount
+        )
+        encoder.endEncoding()
+        commandBuffer.commit()
+        swap(&outputBuffer, &spareOutputBuffer)
     }
 
     private func damageRegions(

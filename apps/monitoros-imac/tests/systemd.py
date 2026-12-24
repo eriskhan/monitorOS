@@ -54,13 +54,17 @@ while True:
     time.sleep(0.05)
 """)
         worker.chmod(0o755)
+        backlight = root / "backlight"
+        backlight.mkdir()
+        (backlight / "max_brightness").write_text("100\n")
+        (backlight / "brightness").write_text("50\n")
 
         # Keep production lifecycle directives verbatim. Only adapt credentials,
         # paths and output for an unprivileged, hardware-free fixture.
         original = (Path(__file__).resolve().parent.parent / "systemd/monitorosd.service").read_text()
         replacements = {
             "User": None, "Group": None,
-            "ExecStart": f'{daemon} --interface m0-no-such-link --drm-sysfs-root {root}/drm --video-worker {worker}',
+            "ExecStart": f'{daemon} --interface m0-no-such-link --drm-sysfs-root {root}/drm --backlight-root {backlight} --control-bind [::1]:{30000 + os.getpid() % 20000} --video-worker {worker}',
             "Environment": f'PATH={root}:/usr/bin:/bin',
             "StandardOutput": f'append:{log}',
             "StandardError": f'append:{log}',

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Lets the Mac reach the iMac over SSH, so "Update iMac.command" works.
+# Only over the Thunderbolt cable (link-local) and only with the Mac's key.
+# Safe to re-run.
+set -euo pipefail
+
+CONF=/etc/ssh/sshd_config.d/50-monitoros.conf
+REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+
+say()  { printf '\033[1;35mmonitorOS\033[0m  %s\n' "$*"; }
+die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+[[ ${EUID} -ne 0 ]] || die "run install-ssh as your normal user; it will use sudo when needed"
+sudo -v
+sudo pacman -S --needed --noconfirm openssh
+# sshd uses the first value it reads, so our drop-in only wins if it is
+# included before the main settings (Arch's default sshd_config does that).
+sudo grep -Eq '^Include /etc/ssh/sshd_config.d/\*\.conf' /etc/ssh/sshd_config ||
+    die "/etc/ssh/sshd_config does not include sshd_config.d first; not changing it"
+
+say "paste the Mac's public key (on the Mac: cat ~/.ssh/id_ed25519.pub)"
+read -r key
+keyfile="$(mktemp)"; trap 'rm -f "$keyfile"' EXIT
+printf '%s\n' "$key" > "$keyfile"
+ssh-keygen -lf "$keyfile" >/dev/null 2>&1 || die "that is not an SSH public key"
+install -d -m700 "$HOME/.ssh"
+touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"
+grep -Fxq "$key" "$HOME/.ssh/authorized_keys" || printf '%s\n' "$key" >> "$HOME/.ssh/authorized_keys"
+
+printf '%s\n' '# managed by monitorOS install-ssh' \
+    '# Only the Mac over Thunderbolt (link-local), only with a key.' \
+    "AllowUsers $USER@fe80::/10" \
+    'PasswordAuthentication no' \
+    'KbdInteractiveAuthentication no' \
+    'PermitRootLogin no' | sudo tee "$CONF" >/dev/null
+sudo ssh-keygen -A >/dev/null
+sudo sshd -t || { sudo rm -f "$CONF"; die "sshd rejected the config; removed it"; }
+# no pipe into grep -q: with pipefail, sshd gets SIGPIPE and the check fails
+[[ "$(sudo sshd -T)" == *$'\npasswordauthentication no'* ]] ||
+    { sudo rm -f "$CONF"; die "password login is still on; removed the config"; }
+
+sudo ln -sf "$REPO/scripts/update-imac" /usr/local/bin/monitoros-update
+sudo systemctl enable sshd.service >/dev/null
+sudo systemctl restart sshd.service
+
+if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q '^Status: active'; then
+    sudo ufw allow in on thunderbolt0 to any port 22 proto tcp comment 'monitorOS ssh' >/dev/null
+fi
+
+cat <<DONE
+
+  SSH ready (Thunderbolt only). On the Mac, add to ~/.ssh/config:
+
+    Host imac
+      HostName monitoros-imac.local
+      User $USER
+
+  Then double-click "scripts/Update iMac.command" in the clone on the Mac.
+
+DONE

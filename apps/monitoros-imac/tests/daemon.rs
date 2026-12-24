@@ -35,7 +35,7 @@ impl Daemon {
         ));
         fs::create_dir(&root).unwrap();
         let control_port = 30_000 + (instance % 20_000) as u16;
-        let control_bind = format!("127.0.0.1:{control_port}");
+        let control_bind = format!("[::1]:{control_port}");
         for name in if stub_ip {
             &["ip", "modprobe"][..]
         } else {
@@ -44,6 +44,11 @@ impl Daemon {
             executable(&root.join(name), "#!/bin/sh\nexit 0\n");
         }
         executable(&root.join("worker"), "#!/bin/sh\ntrap 'printf \"stopped %s\\n\" \"$$\" >> \"$M0_TEST_EVENTS\"; exit 0' TERM INT\nprintf 'started %s\\n' \"$$\" >> \"$M0_TEST_EVENTS\"\nwhile :; do sleep 0.02; done\n");
+        // The control server needs a backlight; give it a fake sysfs one.
+        let backlight = root.join("backlight");
+        fs::create_dir(&backlight).unwrap();
+        fs::write(backlight.join("max_brightness"), "100\n").unwrap();
+        fs::write(backlight.join("brightness"), "50\n").unwrap();
         let log = fs::File::create(root.join("daemon.log")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_monitorosd"));
         command.arg("--drm-sysfs-root").arg(root.join("drm"));
@@ -56,8 +61,10 @@ impl Daemon {
                 interface,
                 "--control-bind",
                 control_bind.as_str(),
-                "--video-worker",
+                "--backlight-root",
             ])
+            .arg(&backlight)
+            .arg("--video-worker")
             .arg(root.join("worker"))
             .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
             .env("M0_TEST_EVENTS", root.join("events"))
@@ -144,6 +151,8 @@ fn real_link_events_recycle_sessions_in_an_isolated_network_namespace() {
             && ipv4.trim().is_empty()
     }
 
+    // A new namespace starts with loopback down, and control binds to [::1].
+    ip(&["link", "set", "lo", "up"]);
     let mut daemon = Daemon::with_interface("m0tb", false);
     daemon.until(|daemon| daemon.started().len() == 1);
     ip(&["link", "add", "m0tb", "type", "dummy"]);

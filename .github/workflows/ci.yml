@@ -35,6 +35,13 @@ jobs:
           bash -n scripts/install
           bash -n scripts/install-imac
           bash -n scripts/install-device
+          bash -n scripts/install-virtualhere
+          bash -n scripts/install-storage
+          bash -n scripts/update-imac
+          bash -n scripts/install-ssh
+          bash -n "scripts/Update iMac.command"
+          bash scripts/tests/install-virtualhere.sh
+          bash scripts/tests/install-storage.sh
           bash -n scripts/release-macos
           bash -n scripts/version
           scripts/version | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
@@ -52,6 +59,7 @@ jobs:
         run: |
           make -C apps/monitoros-imac/video stream
           make -C apps/monitoros-imac/video stream-test
+          make -C apps/monitoros-imac/video camera camera-test
           cargo build --release -p monitoros-imac
           make -C apps/monitoros-imac install-test
           make -C apps/monitoros-imac service-test
@@ -69,6 +77,11 @@ jobs:
         run: |
           swift build -c release --package-path apps/helper-macos
           swift run -c release --package-path apps/helper-macos monitoros-helper --self-test
+
+      - name: Test and build camera receiver
+        run: |
+          swift test --package-path apps/camera-receiver-macos
+          swift build -c release --package-path apps/camera-receiver-macos
 
       - name: Build controller
         run: swift build -c release --package-path apps/controller-macos

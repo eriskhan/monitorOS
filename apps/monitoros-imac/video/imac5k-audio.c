@@ -3,8 +3,10 @@
 #include "imac5k-audio.h"
 
 #include <alsa/asoundlib.h>
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -41,7 +43,11 @@ struct audio_header {
     uint32_t frame_count;
 };
 
+#define AUDIO_PCM_DEVICE_MAX 300u
+
 struct monitoros_audio_sink {
+    char pcm_device[AUDIO_PCM_DEVICE_MAX];
+    const char *peer_interface;
     int listener_fd;
     pthread_t thread;
     bool thread_started;
@@ -146,6 +152,19 @@ static int parse_audio_header(
     return 0;
 }
 
+bool monitoros_peer_allowed(const struct sockaddr_in6 *peer,
+                            const char *interface)
+{
+    if (interface == NULL) {
+        return true;
+    }
+    const unsigned index = if_nametoindex(interface);
+    return index != 0u &&
+           peer->sin6_family == AF_INET6 &&
+           IN6_IS_ADDR_LINKLOCAL(&peer->sin6_addr) &&
+           peer->sin6_scope_id == index;
+}
+
 static int create_listener(void)
 {
     const int fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -211,12 +230,40 @@ static int receive_exact(
     return 1;
 }
 
+int monitoros_audio_pcm_device(const char *node_name,
+                               char *out, size_t out_size)
+{
+    if (node_name == NULL) {
+        const int written = snprintf(out, out_size, "pipewire");
+        return written < 0 || (size_t)written >= out_size ? -1 : 0;
+    }
+
+    /* The name lands inside an ALSA argument string, so refuse anything
+     * that could add arguments (',' '=' '}' quotes or whitespace). */
+    const size_t length = strlen(node_name);
+    if (length == 0u || length >= 256u) {
+        return -1;
+    }
+    for (size_t i = 0u; i < length; ++i) {
+        const char c = node_name[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                        c == '-' || c == ':';
+        if (!ok) {
+            return -1;
+        }
+    }
+
+    const int written = snprintf(out, out_size, "pipewire:NODE=%s", node_name);
+    return written < 0 || (size_t)written >= out_size ? -1 : 0;
+}
+
 static int configure_pcm(
+    const char *device,
     snd_pcm_t **out_pcm,
     snd_pcm_uframes_t *out_buffer_frames,
     snd_pcm_uframes_t *out_period_frames)
 {
-    const char *device = "pipewire";
     snd_pcm_t *pcm = NULL;
     int result = snd_pcm_open(
         &pcm, device, SND_PCM_STREAM_PLAYBACK, 0);
@@ -436,7 +483,7 @@ static int play_client(
     snd_pcm_uframes_t buffer_frames = 0u;
     snd_pcm_uframes_t period_frames = 0u;
     if (configure_pcm(
-            &pcm, &buffer_frames, &period_frames) != 0) {
+            sink->pcm_device, &pcm, &buffer_frames, &period_frames) != 0) {
         return -1;
     }
 
@@ -657,8 +704,11 @@ static void *audio_thread_main(void *opaque)
             continue;
         }
 
+        struct sockaddr_in6 peer = {0};
+        socklen_t peer_length = sizeof(peer);
         const int client_fd =
-            accept4(sink->listener_fd, NULL, NULL, SOCK_CLOEXEC);
+            accept4(sink->listener_fd, (struct sockaddr *)&peer,
+                    &peer_length, SOCK_CLOEXEC);
         if (client_fd < 0) {
             if (errno == EINTR) {
                 continue;
@@ -666,6 +716,14 @@ static void *audio_thread_main(void *opaque)
             fprintf(stderr,
                     "speaker audio: accept failed: %s\n",
                     strerror(errno));
+            continue;
+        }
+
+        if (!monitoros_peer_allowed(&peer, sink->peer_interface)) {
+            fprintf(stderr,
+                    "speaker audio: refused client not on %s link-local\n",
+                    sink->peer_interface);
+            close(client_fd);
             continue;
         }
 
@@ -686,7 +744,9 @@ static void *audio_thread_main(void *opaque)
     return NULL;
 }
 
-int monitoros_audio_sink_create(struct monitoros_audio_sink **out_sink)
+int monitoros_audio_sink_create(struct monitoros_audio_sink **out_sink,
+                                const char *node_name,
+                                const char *peer_interface)
 {
     if (out_sink == NULL) {
         errno = EINVAL;
@@ -699,6 +759,15 @@ int monitoros_audio_sink_create(struct monitoros_audio_sink **out_sink)
         return -1;
     }
 
+    if (monitoros_audio_pcm_device(node_name, sink->pcm_device,
+                                   sizeof(sink->pcm_device)) != 0) {
+        fprintf(stderr, "speaker audio: invalid sink node name\n");
+        free(sink);
+        errno = EINVAL;
+        return -1;
+    }
+
+    sink->peer_interface = peer_interface;
     sink->listener_fd = create_listener();
     if (sink->listener_fd < 0) {
         free(sink);
@@ -724,8 +793,8 @@ int monitoros_audio_sink_create(struct monitoros_audio_sink **out_sink)
     printf(
         "speaker audio: listening on [::]:%u "
         "for timestamped 48 kHz stereo s16le "
-        "(PipeWire sink 48 kHz)\n",
-        AUDIO_PORT);
+        "(ALSA %s, 48 kHz)\n",
+        AUDIO_PORT, sink->pcm_device);
     fflush(stdout);
 
     *out_sink = sink;
@@ -803,6 +872,29 @@ int monitoros_audio_self_test(void)
         header.frame_count != 128u) {
         fprintf(stderr,
                 "audio self-test failed: valid block rejected\n");
+        return 1;
+    }
+
+    char device[AUDIO_PCM_DEVICE_MAX];
+    if (monitoros_audio_pcm_device(NULL, device, sizeof(device)) != 0 ||
+        strcmp(device, "pipewire") != 0 ||
+        monitoros_audio_pcm_device("alsa_output.pci-0000_00_1f.3.analog-stereo",
+                                   device, sizeof(device)) != 0 ||
+        strcmp(device,
+               "pipewire:NODE=alsa_output.pci-0000_00_1f.3.analog-stereo") != 0 ||
+        monitoros_audio_pcm_device("a,SERVER=x", device, sizeof(device)) == 0 ||
+        monitoros_audio_pcm_device("a b", device, sizeof(device)) == 0 ||
+        monitoros_audio_pcm_device("", device, sizeof(device)) == 0) {
+        fprintf(stderr,
+                "audio self-test failed: sink device name\n");
+        return 1;
+    }
+
+    struct sockaddr_in6 peer = {.sin6_family = AF_INET6, .sin6_scope_id = 1u};
+    inet_pton(AF_INET6, "fe80::1", &peer.sin6_addr);
+    if (!monitoros_peer_allowed(&peer, NULL) ||
+        monitoros_peer_allowed(&peer, "monitoros-no-such-if")) {
+        fprintf(stderr, "audio self-test failed: peer filter\n");
         return 1;
     }
 

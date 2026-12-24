@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
@@ -46,9 +47,8 @@
 #define FRAME_MAILBOX_SLOTS 3u
 #define DAMAGE_HISTORY_SLOTS 8u
 #define REDRAW_MAX_RECTS (FRAME_MAX_RECTS * DAMAGE_HISTORY_SLOTS)
-#define VIDEO_AUDIO_PRESENT_LEAD_NS 8000000ULL
-#define VIDEO_AUDIO_MAX_WAIT_NS 8000000ULL
 #define VIDEO_AUDIO_DROP_LATE_MS 25.0
+#define BACKLOG_DROP_FRAMES 3u
 #define BRIGHTNESS_FINE_STEPS 64u
 #define BRIGHTNESS_SOFTWARE_FLOOR_UNIT 13u
 
@@ -100,8 +100,6 @@ struct stream_metrics {
     bool have_previous_frame_id;
     double first_wall_seconds;
     double last_wall_seconds;
-    struct timing_stat audio_sync_wait;
-    uint64_t audio_sync_wait_caps;
     struct timing_stat render;
     struct timing_stat flip;
     struct timing_stat total;
@@ -298,67 +296,77 @@ static double monotonic_seconds(void)
     return (double)now.tv_sec + (double)now.tv_nsec / 1000000000.0;
 }
 
-static double wait_for_audio_timeline(
+/*
+ * Positive when video is ahead of the speakers. Video is never held back for
+ * audio: the ~60 ms audio buffer is far more than a frame could usefully wait.
+ */
+static double audio_video_delta_ms(
     const struct monitoros_audio_sink *audio_sink,
-    uint64_t frame_pts_nanos,
-    double *waited_ms,
-    bool *wait_cap_reached)
+    uint64_t frame_pts_nanos)
 {
     uint64_t audio_pts_nanos = 0u;
-    const double wait_start = monotonic_seconds();
-    const double wait_deadline =
-        wait_start + (double)VIDEO_AUDIO_MAX_WAIT_NS / 1000000000.0;
+    if (!monitoros_audio_sink_master_pts(audio_sink, &audio_pts_nanos)) {
+        return 0.0;
+    }
+    return (double)((int64_t)frame_pts_nanos - (int64_t)audio_pts_nanos) /
+           1000000.0;
+}
 
-    *wait_cap_reached = false;
+/*
+ * With 60 fps in and 60 Hz out, a queued frame never drains by itself and adds
+ * a refresh of lag to everything after it. True once a newer frame has been
+ * waiting for BACKLOG_DROP_FRAMES frames in a row; shorter runs are jitter.
+ */
+static bool backlog_persists(bool newer_ready, unsigned *streak)
+{
+    *streak = newer_ready ? *streak + 1u : 0u;
+    if (*streak < BACKLOG_DROP_FRAMES) {
+        return false;
+    }
+    *streak = 0u;
+    return true;
+}
 
-    while (!stop_requested &&
-           monitoros_audio_sink_master_pts(
-               audio_sink, &audio_pts_nanos)) {
-        const uint64_t target =
-            audio_pts_nanos + VIDEO_AUDIO_PRESENT_LEAD_NS;
-        if (frame_pts_nanos <= target) {
-            break;
-        }
+static bool copy_sysfs_value(const char *from, const char *to)
+{
+    char value[32];
+    FILE *file = fopen(from, "r");
+    if (file == NULL) {
+        return false;
+    }
+    const bool have_value = fgets(value, sizeof(value), file) != NULL;
+    fclose(file);
+    if (!have_value || (file = fopen(to, "w")) == NULL) {
+        return false;
+    }
+    const bool written = fputs(value, file) >= 0;
+    return fclose(file) == 0 && written;
+}
 
-        const double now = monotonic_seconds();
-        if (now >= wait_deadline) {
-            *wait_cap_reached = true;
-            break;
-        }
-
-        uint64_t wait_nanos = frame_pts_nanos - target;
-        const uint64_t remaining_nanos =
-            (uint64_t)((wait_deadline - now) * 1000000000.0);
-        if (wait_nanos > remaining_nanos) {
-            wait_nanos = remaining_nanos;
-        }
-        if (wait_nanos > 2000000ULL) {
-            wait_nanos = 2000000ULL;
-        }
-        if (wait_nanos < 100000ULL) {
-            wait_nanos = 100000ULL;
-        }
-
-        struct timespec delay = {
-            .tv_sec = 0,
-            .tv_nsec = (long)wait_nanos,
-        };
-        while (nanosleep(&delay, &delay) != 0 &&
-               errno == EINTR && !stop_requested) {
+/*
+ * Between frames the CPU falls to 800 MHz and does not ramp up in time, which
+ * doubles full-frame receive time (15 -> 30 ms). Hold the clock up while a
+ * source is connected; idle cores still enter their sleep states.
+ */
+static void hold_cpu_clock(bool hold)
+{
+    glob_t policies = {0};
+    size_t updated = 0u;
+    if (glob("/sys/devices/system/cpu/cpufreq/policy*", 0, NULL,
+             &policies) == 0) {
+        for (size_t i = 0u; i < policies.gl_pathc; ++i) {
+            char from[256];
+            char to[256];
+            snprintf(from, sizeof(from), "%s/cpuinfo_%s_freq",
+                     policies.gl_pathv[i], hold ? "max" : "min");
+            snprintf(to, sizeof(to), "%s/scaling_min_freq",
+                     policies.gl_pathv[i]);
+            updated += copy_sysfs_value(from, to) ? 1u : 0u;
         }
     }
-
-    *waited_ms =
-        (monotonic_seconds() - wait_start) * 1000.0;
-
-    if (monitoros_audio_sink_master_pts(
-            audio_sink, &audio_pts_nanos)) {
-        return (
-            (double)((int64_t)frame_pts_nanos -
-                     (int64_t)audio_pts_nanos)) /
-            1000000.0;
-    }
-    return 0.0;
+    printf("CPU clock floor %s on %zu of %zu policies\n",
+           hold ? "raised" : "restored", updated, (size_t)policies.gl_pathc);
+    globfree(&policies);
 }
 
 static void timing_add(struct timing_stat *stat, double milliseconds)
@@ -999,6 +1007,114 @@ static void *receiver_thread_main(void *data)
 
     frame_mailbox_close(mailbox, false);
     return NULL;
+}
+
+/* Whole-token match in a space separated EGL/GL extension string. */
+static bool extension_list_contains(const char *list, const char *name)
+{
+    if (list == NULL || name == NULL || name[0] == '\0') {
+        return false;
+    }
+    const size_t length = strlen(name);
+    for (const char *at = strstr(list, name); at != NULL;
+         at = strstr(at + 1, name)) {
+        const bool starts = at == list || at[-1] == ' ';
+        const bool ends = at[length] == '\0' || at[length] == ' ';
+        if (starts && ends) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void damage_set_from_slot(const struct frame_slot *slot,
+                                 struct damage_set *damage)
+{
+    damage->full = slot->header.rect_count == 0u;
+    damage->rect_count = damage->full ? 0u : slot->header.rect_count;
+    if (damage->rect_count > 0u) {
+        memcpy(damage->rects, slot->rects,
+               (size_t)damage->rect_count * sizeof(damage->rects[0]));
+    }
+}
+
+/* Records what this swap changed, newest last, for later buffer-age repair. */
+static void damage_history_push(struct renderer *renderer,
+                                const struct damage_set *damage)
+{
+    renderer->damage_history[renderer->damage_history_next] = *damage;
+    renderer->damage_history_next =
+        (renderer->damage_history_next + 1u) % DAMAGE_HISTORY_SLOTS;
+    if (renderer->damage_history_count < DAMAGE_HISTORY_SLOTS) {
+        renderer->damage_history_count += 1u;
+    }
+}
+
+/*
+ * EGL_EXT_buffer_age: a back buffer of age N still shows the frame from N
+ * swaps ago, so it needs this frame's damage plus the N-1 previous damages.
+ * Returns false (redraw everything) whenever that cannot be proven.
+ */
+static bool build_partial_redraw_rects(const struct renderer *renderer,
+                                       const struct damage_set *current,
+                                       EGLint buffer_age,
+                                       struct frame_rect *out,
+                                       size_t capacity,
+                                       size_t *out_count)
+{
+    *out_count = 0u;
+    if (buffer_age <= 0 || current->full ||
+        (size_t)(buffer_age - 1) > renderer->damage_history_count) {
+        return false;
+    }
+
+    const struct damage_set *sets[DAMAGE_HISTORY_SLOTS + 1u];
+    size_t set_count = 0u;
+    sets[set_count++] = current;
+    for (size_t back = 1u; back < (size_t)buffer_age; ++back) {
+        const size_t index =
+            (renderer->damage_history_next + DAMAGE_HISTORY_SLOTS - back) %
+            DAMAGE_HISTORY_SLOTS;
+        sets[set_count++] = &renderer->damage_history[index];
+    }
+
+    for (size_t i = 0u; i < set_count; ++i) {
+        if (sets[i]->full ||
+            *out_count + sets[i]->rect_count > capacity) {
+            *out_count = 0u;
+            return false;
+        }
+        memcpy(out + *out_count, sets[i]->rects,
+               (size_t)sets[i]->rect_count * sizeof(out[0]));
+        *out_count += sets[i]->rect_count;
+    }
+    return *out_count > 0u;
+}
+
+/*
+ * Frame rects are top-down; GL scissor is bottom-up (the quad maps texture
+ * row 0 to the top). Grow by a small margin so linear filtering next to a
+ * changed rect is repainted too, then clamp to the panel.
+ */
+#define SCISSOR_MARGIN 2u
+static void frame_rect_to_gl_scissor(const struct frame_rect *rect,
+                                     GLint *x, GLint *y,
+                                     GLsizei *width, GLsizei *height)
+{
+    const uint32_t left = rect->x > SCISSOR_MARGIN ? rect->x - SCISSOR_MARGIN : 0u;
+    const uint32_t top = rect->y > SCISSOR_MARGIN ? rect->y - SCISSOR_MARGIN : 0u;
+    uint32_t right = rect->x + rect->width + SCISSOR_MARGIN;
+    uint32_t bottom = rect->y + rect->height + SCISSOR_MARGIN;
+    if (right > MONITOROS_WIDTH) {
+        right = MONITOROS_WIDTH;
+    }
+    if (bottom > MONITOROS_HEIGHT) {
+        bottom = MONITOROS_HEIGHT;
+    }
+    *x = (GLint)left;
+    *y = (GLint)(MONITOROS_HEIGHT - bottom);
+    *width = (GLsizei)(right - left);
+    *height = (GLsizei)(bottom - top);
 }
 
 static GLuint compile_shader(GLenum type, const char *source)
@@ -1775,7 +1891,7 @@ static void print_metrics(const struct stream_metrics *metrics,
            (unsigned long long)metrics->frames);
     printf("receiver max queued updates: %zu\n",
            mailbox->max_ready_count);
-    printf("A/V sync catch-up drops: %llu\n",
+    printf("catch-up drops: %llu\n",
            (unsigned long long)metrics->sync_drops);
     printf("presentation skipped frame IDs: %llu\n",
            (unsigned long long)metrics->presentation_skips);
@@ -1800,20 +1916,156 @@ static void print_metrics(const struct stream_metrics *metrics,
            (unsigned long long)renderer->buffer_age_zero_frames,
            (unsigned long long)renderer->buffer_age_history_fallbacks,
            (unsigned long long)renderer->buffer_age_query_failures);
-    printf("A/V sync wait: mean=%.3f ms max=%.3f ms caps=%llu\n",
-           timing_mean(&metrics->audio_sync_wait),
-           metrics->audio_sync_wait.max_ms,
-           (unsigned long long)metrics->audio_sync_wait_caps);
     printf("KMS flip wait: mean=%.3f ms max=%.3f ms\n",
            timing_mean(&metrics->flip), metrics->flip.max_ms);
     printf("display-thread work: mean=%.3f ms max=%.3f ms\n",
            timing_mean(&metrics->total), metrics->total.max_ms);
 }
 
+static int self_test(void)
+{
+    uint8_t bytes[FRAME_HEADER_SIZE] = {0};
+    memcpy(bytes, FRAME_MAGIC_V2, 8);
+    write_be32(bytes + 8, FRAME_HEADER_SIZE);
+    write_be64(bytes + 12, 42u);
+    write_be64(bytes + 20, 123456789u);
+    write_be32(bytes + 28, MONITOROS_WIDTH);
+    write_be32(bytes + 32, MONITOROS_HEIGHT);
+    write_be32(bytes + 36, FRAME_FOURCC_YUVF);
+    write_be32(bytes + 40, 1u);
+    write_be32(bytes + 44, FRAME_YUV422_STRIDE);
+    write_be32(bytes + 52, FRAME_YUV422_BYTES);
+
+    struct frame_header header = {0};
+    if (parse_frame_header(bytes, &header) != 0 ||
+        header.frame_id != 42u || header.pts_nanos != 123456789u ||
+        header.rect_count != 0u) {
+        fputs("self-test failed: valid full frame rejected\n", stderr);
+        return 1;
+    }
+
+    write_be32(bytes + 60, FRAME_MAX_RECTS + 1u);
+    if (parse_frame_header(bytes, &header) == 0) {
+        fputs("self-test failed: too many rects accepted\n", stderr);
+        return 1;
+    }
+    write_be32(bytes + 60, 0u);
+    write_be32(bytes + 28, 1920u);
+    if (parse_frame_header(bytes, &header) == 0) {
+        fputs("self-test failed: wrong geometry accepted\n", stderr);
+        return 1;
+    }
+    write_be32(bytes + 28, MONITOROS_WIDTH);
+    bytes[0] = 'X';
+    if (parse_frame_header(bytes, &header) == 0) {
+        fputs("self-test failed: wrong magic accepted\n", stderr);
+        return 1;
+    }
+
+    char host[NI_MAXHOST];
+    char service[NI_MAXSERV];
+    if (split_bind_target("[fe80::1%thunderbolt0]:5202", host, sizeof(host),
+                          service, sizeof(service)) != 0 ||
+        strcmp(host, "fe80::1%thunderbolt0") != 0 ||
+        strcmp(service, "5202") != 0 ||
+        split_bind_target("127.0.0.1:5202", host, sizeof(host),
+                          service, sizeof(service)) == 0 ||
+        split_bind_target("[::]5202", host, sizeof(host),
+                          service, sizeof(service)) == 0) {
+        fputs("self-test failed: bind target parsing\n", stderr);
+        return 1;
+    }
+
+    unsigned streak = 0u;
+    for (unsigned i = 0; i < 12u; ++i) {
+        if (backlog_persists(i % 3u != 0u, &streak)) {
+            fputs("self-test failed: jitter treated as backlog\n", stderr);
+            return 1;
+        }
+    }
+    streak = 0u;
+    for (unsigned i = 1; i <= 6u; ++i) {
+        if (backlog_persists(true, &streak) != (i % BACKLOG_DROP_FRAMES == 0u)) {
+            fputs("self-test failed: backlog not drained\n", stderr);
+            return 1;
+        }
+    }
+
+    if (!extension_list_contains("EGL_KHR_a EGL_EXT_buffer_age", "EGL_EXT_buffer_age") ||
+        extension_list_contains("EGL_EXT_buffer_age_x", "EGL_EXT_buffer_age") ||
+        extension_list_contains(NULL, "EGL_EXT_buffer_age")) {
+        fputs("self-test failed: extension matching\n", stderr);
+        return 1;
+    }
+
+    static struct renderer renderer;
+    static struct damage_set damage;
+    struct frame_rect redraw[REDRAW_MAX_RECTS];
+    size_t redraw_count = 0u;
+    damage.full = false;
+    damage.rect_count = 1u;
+    damage.rects[0] = (struct frame_rect){.x = 10u, .y = 20u, .width = 30u, .height = 40u};
+    /* Age 1 needs only this frame; age 3 needs two remembered frames. */
+    if (!build_partial_redraw_rects(&renderer, &damage, 1, redraw,
+                                    REDRAW_MAX_RECTS, &redraw_count) ||
+        redraw_count != 1u ||
+        build_partial_redraw_rects(&renderer, &damage, 3, redraw,
+                                   REDRAW_MAX_RECTS, &redraw_count) ||
+        build_partial_redraw_rects(&renderer, &damage, 0, redraw,
+                                   REDRAW_MAX_RECTS, &redraw_count)) {
+        fputs("self-test failed: buffer age without history\n", stderr);
+        return 1;
+    }
+    damage_history_push(&renderer, &damage);
+    damage_history_push(&renderer, &damage);
+    if (!build_partial_redraw_rects(&renderer, &damage, 3, redraw,
+                                    REDRAW_MAX_RECTS, &redraw_count) ||
+        redraw_count != 3u) {
+        fputs("self-test failed: buffer age history union\n", stderr);
+        return 1;
+    }
+    static struct damage_set full_damage;
+    full_damage.full = true;
+    damage_history_push(&renderer, &full_damage);
+    if (build_partial_redraw_rects(&renderer, &damage, 2, redraw,
+                                   REDRAW_MAX_RECTS, &redraw_count)) {
+        fputs("self-test failed: full frame in history not honored\n", stderr);
+        return 1;
+    }
+
+    GLint gl_x = 0;
+    GLint gl_y = 0;
+    GLsizei gl_width = 0;
+    GLsizei gl_height = 0;
+    frame_rect_to_gl_scissor(&damage.rects[0], &gl_x, &gl_y, &gl_width, &gl_height);
+    const struct frame_rect corner = {
+        .x = MONITOROS_WIDTH - 2u, .y = 0u, .width = 2u, .height = 2u};
+    GLint cx = 0;
+    GLint cy = 0;
+    GLsizei cw = 0;
+    GLsizei ch = 0;
+    frame_rect_to_gl_scissor(&corner, &cx, &cy, &cw, &ch);
+    if (gl_x != 8 || gl_width != 34 || gl_height != 44 ||
+        gl_y != (GLint)(MONITOROS_HEIGHT - 62u) ||
+        cx != (GLint)(MONITOROS_WIDTH - 4u) || cw != 4 ||
+        cy != (GLint)(MONITOROS_HEIGHT - 4u) || ch != 4) {
+        fputs("self-test failed: GL scissor mapping\n", stderr);
+        return 1;
+    }
+
+    if (monitoros_audio_self_test() != 0) {
+        return 1;
+    }
+
+    puts("imac5k-stream self-test passed");
+    return 0;
+}
+
 static void usage(const char *program)
 {
     printf("usage: %s [--device /dev/dri/cardN] [--bind TARGET] "
-           "[--brightness-fd FD] [--self-test]\n",
+           "[--brightness-fd FD] [--audio-sink NODE] [--peer-interface IF] "
+           "[--self-test]\n",
            program);
     puts("");
     puts("receives monitorOS 5120x2880 packed 4:2:2/yuvf updates");
@@ -1827,6 +2079,8 @@ int main(int argc, char **argv)
     const char *device = "/dev/dri/card0";
     const char *bind_address = DEFAULT_BIND;
     int brightness_fd = -1;
+    const char *audio_sink_name = NULL;
+    const char *peer_interface = NULL;
     bool run_self_test = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -1858,6 +2112,18 @@ int main(int argc, char **argv)
                 return 64;
             }
             brightness_fd = (int)parsed;
+        } else if (strcmp(argv[i], "--peer-interface") == 0) {
+            if (++i >= argc) {
+                fputs("--peer-interface requires an interface name\n", stderr);
+                return 64;
+            }
+            peer_interface = argv[i];
+        } else if (strcmp(argv[i], "--audio-sink") == 0) {
+            if (++i >= argc) {
+                fputs("--audio-sink requires a PipeWire node.name\n", stderr);
+                return 64;
+            }
+            audio_sink_name = argv[i];
         } else if (strcmp(argv[i], "--self-test") == 0) {
             run_self_test = true;
         } else if (strcmp(argv[i], "--help") == 0 ||
@@ -1935,7 +2201,7 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    if (monitoros_audio_sink_create(&audio_sink) != 0) {
+    if (monitoros_audio_sink_create(&audio_sink, audio_sink_name, peer_interface) != 0) {
         fprintf(stderr,
                 "failed to start speaker audio sink: %s\n",
                 strerror(errno));
@@ -1950,14 +2216,26 @@ int main(int argc, char **argv)
     printf("listening on %s for 5120x2880 yuvf frames\n", bind_address);
     fflush(stdout);
 
-    client_fd = accept4(listener_fd, NULL, NULL, SOCK_CLOEXEC);
-    if (client_fd < 0) {
-        if (errno == EINTR && stop_requested) {
-            result = 0;
+    for (;;) {
+        struct sockaddr_in6 peer = {0};
+        socklen_t peer_length = sizeof(peer);
+        client_fd = accept4(listener_fd, (struct sockaddr *)&peer,
+                            &peer_length, SOCK_CLOEXEC);
+        if (client_fd < 0) {
+            if (errno == EINTR && stop_requested) {
+                result = 0;
+                goto cleanup;
+            }
+            perror("accept4");
             goto cleanup;
         }
-        perror("accept4");
-        goto cleanup;
+        if (monitoros_peer_allowed(&peer, peer_interface)) {
+            break;
+        }
+        fprintf(stderr, "refused video client not on %s link-local\n",
+                peer_interface);
+        close(client_fd);
+        client_fd = -1;
     }
 
     int receive_buffer_bytes = 0;
@@ -1971,6 +2249,7 @@ int main(int argc, char **argv)
                 strerror(errno));
     }
 
+    hold_cpu_clock(true);
     puts("transport connected; starting dedicated receiver thread");
     fflush(stdout);
 
@@ -1990,6 +2269,7 @@ int main(int argc, char **argv)
     }
     receiver_started = true;
 
+    unsigned backlog_streak = 0u;
     while (!stop_requested) {
         struct frame_slot *slot = frame_mailbox_acquire_next(&frame_mailbox);
         if (slot == NULL) {
@@ -2012,21 +2292,6 @@ int main(int argc, char **argv)
         }
 
         const double frame_start = monotonic_seconds();
-        double audio_sync_wait_ms = 0.0;
-        bool audio_sync_wait_cap = false;
-        const double audio_sync_ms =
-            wait_for_audio_timeline(
-                audio_sink,
-                slot->header.pts_nanos,
-                &audio_sync_wait_ms,
-                &audio_sync_wait_cap);
-        timing_add(
-            &metrics.audio_sync_wait,
-            audio_sync_wait_ms);
-        if (audio_sync_wait_cap) {
-            metrics.audio_sync_wait_caps += 1u;
-        }
-
         /*
          * Delta updates are stateful, so every received update must be applied
          * in order. If the display side falls behind, the bounded receiver FIFO
@@ -2048,9 +2313,13 @@ int main(int argc, char **argv)
             break;
         }
 
+        const double audio_sync_ms =
+            audio_video_delta_ms(audio_sink, slot->header.pts_nanos);
+        const bool newer_ready = frame_mailbox_has_ready(&frame_mailbox);
+        const bool backlog = backlog_persists(newer_ready, &backlog_streak);
         const bool drop_late_frame =
-            audio_sync_ms < -VIDEO_AUDIO_DROP_LATE_MS &&
-            frame_mailbox_has_ready(&frame_mailbox);
+            backlog ||
+            (newer_ready && audio_sync_ms < -VIDEO_AUDIO_DROP_LATE_MS);
 
         double render_ms = 0.0;
         const int present_result =
@@ -2073,19 +2342,16 @@ int main(int argc, char **argv)
         const double total_ms =
             (frame_end - frame_start) * 1000.0;
 
-        if (audio_sync_wait_ms > 4.0 ||
-            render_ms > 25.0 ||
+        if (render_ms > 25.0 ||
             flip_ms > 25.0 ||
             total_ms > 33.0) {
             fprintf(stderr,
-                    "slow display: frame=%llu sync_wait=%.3f ms "
-                    "render=%.3f ms flip=%.3f ms total=%.3f ms%s\n",
+                    "slow display: frame=%llu "
+                    "render=%.3f ms flip=%.3f ms total=%.3f ms\n",
                     (unsigned long long)slot->header.frame_id,
-                    audio_sync_wait_ms,
                     render_ms,
                     flip_ms,
-                    total_ms,
-                    audio_sync_wait_cap ? " sync-cap" : "");
+                    total_ms);
         }
 
         metrics_record(
@@ -2104,14 +2370,13 @@ int main(int argc, char **argv)
             pthread_mutex_unlock(&frame_mailbox.mutex);
 
             printf("visible frames=%llu received=%llu queued=%zu "
-                   "recv=%.2fms sync_wait=%.2fms render=%.2fms "
+                   "recv=%.2fms render=%.2fms "
                    "flip=%.2fms total=%.2fms "
                    "av_delta=%+.2fms audio_buffer_error=%+.2fms\n",
                    (unsigned long long)metrics.frames,
                    (unsigned long long)received_frames,
                    queued_updates,
                    timing_mean(&receive_stat),
-                   timing_mean(&metrics.audio_sync_wait),
                    timing_mean(&metrics.render),
                    timing_mean(&metrics.flip),
                    timing_mean(&metrics.total),
@@ -2157,6 +2422,7 @@ cleanup:
     }
 
     if (client_fd >= 0) {
+        hold_cpu_clock(false);
         close(client_fd);
     }
     if (listener_fd >= 0) {

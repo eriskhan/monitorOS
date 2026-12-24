@@ -49,6 +49,8 @@ monitorOS provides:
 - automatic discovery and reconnect through **Bonjour**;
 - native-style **macOS brightness controls**, including fine adjustment;
 - an **iMac Speakers** macOS audio output with volume and mute controls;
+- a **menu bar item** showing the connected iMac, link stats and Mac memory
+  pressure;
 - a dedicated appliance boot mode while preserving regular Omarchy for
   recovery and development.
 
@@ -249,6 +251,156 @@ From there:
 - unplug and reconnect the Thunderbolt cable whenever needed.
 
 Connection and reconnection are automatic during normal operation.
+
+## Optional features
+
+### Installing from a clone
+
+The one-line installer above downloads the latest release. To run the current
+source instead, install from a clone on the iMac:
+
+```sh
+git clone https://github.com/eriskhan/monitorOS.git
+cd monitorOS
+./scripts/install-imac
+```
+
+To update later, from the same folder: `./scripts/update-imac` (pulls the
+repository, re-runs the installer, offers a reboot if the kernel changed).
+
+To update from the Mac instead, run `./scripts/install-ssh` on the iMac once
+(SSH with the Mac's key only, Thunderbolt link-local only), add the
+`Host imac` block it prints to `~/.ssh/config` on the Mac, then double-click
+`scripts/Update iMac.command` in the clone on the Mac. Use a Mac with its own
+screen: the iMac display goes dark while monitorOS restarts.
+
+### Headphone jack
+
+Plug headphones or speakers into the iMac's 3.5 mm jack. With the default
+setup the audio goes to the PipeWire default sink; WirePlumber moves it to the
+Headphones route when the jack reports plugged in and back to the speakers on
+unplug, and the Mac volume keys follow whichever route is active.
+
+If the iMac shows headphones as a separate sink, or you want to pin one, edit
+`/etc/monitoros/audio-output.env` (created once by the installer, never
+overwritten) and run `sudo systemctl restart monitorosd.service`:
+
+```sh
+MONITOROS_AUDIO_SINK=            # node.name of the speaker/default sink
+MONITOROS_HEADPHONE_SINK=        # node.name of a separate headphone sink
+MONITOROS_HEADPHONE_JACK_CARD=0  # ALSA card with the "Headphone Jack" control
+```
+
+List node names with `wpctl status -n`. In split-sink mode the playback sink
+is chosen when the Mac connects audio; volume and mute follow the jack per
+key press.
+
+### iMac camera as a Mac webcam
+
+`imac-camera` runs on the iMac in appliance mode (`monitoros-camera.service`,
+unprivileged) and serves the camera on TCP 5205. The camera is opened only
+while a Mac is connected, so its light is off otherwise.
+
+On the Mac, run the receiver and feed it into OBS Virtual Camera:
+[apps/camera-receiver-macos/README.md](apps/camera-receiver-macos/README.md).
+A native macOS camera extension is not possible without a paid Apple
+developer account: [docs/camera-extension.md](docs/camera-extension.md).
+
+The 2017 iMac's FaceTime HD camera is most likely a PCIe device that Linux
+only supports through the out-of-tree `facetimehd` driver and firmware
+extracted from Apple's driver package. That is not installed by monitorOS;
+check `ls /dev/video*` first.
+
+### USB ports (Stream Deck, keyboard and mouse charging)
+
+Charging needs nothing: the iMac powers its USB ports while it is on.
+
+To use a device plugged into the iMac (for example an Elgato Stream Deck) on
+the Mac, install the VirtualHere USB server. `install-imac` offers it (default
+no), or run `./scripts/install-virtualhere`. It runs only in appliance mode.
+On the Mac:
+
+1. Install the [VirtualHere client](https://www.virtualhere.com/usb_client_software)
+   (macOS 12 or newer).
+2. If the iMac does not appear, right click "USB Hubs", "Specify Hubs...",
+   and add the iMac's Thunderbolt address with port 7575.
+3. Right click the Stream Deck, choose "Use", then open the Elgato app.
+
+The free VirtualHere tier shares **one device at a time**, without a time
+limit. Webcams and microphones do not work through VirtualHere on macOS,
+which is why the camera has its own bridge. VirtualHere is proprietary; it is
+downloaded from virtualhere.com at install time and checked against its
+published SHA1SUM.
+
+### iMac storage in Finder
+
+The iMac's internal drive can hold files for the Mac. `install-imac` offers
+it (default no), or run `./scripts/install-storage`. It installs Samba, shares
+`/srv/imac-storage` as **iMac**, and asks for a password for your iMac user.
+monitorosd then advertises it over Bonjour, so on the Mac it appears in the
+Finder sidebar as **monitorOS iMac**: click it, Connect As your iMac user, and
+tick Remember.
+
+Fusion Drive iMacs have two internal disks, an SSD and a hard disk, and
+Omarchy is usually installed on only one. The installer looks for an internal
+disk with nothing mounted from it, shows it, and offers to erase it and use it
+for the share (ext4, label `imac-storage`, mounted at `/srv/imac-storage` from
+`/etc/fstab` with `nofail`, so a dead disk never blocks the boot). You must
+type the device name to confirm; Enter skips. To share some other folder
+instead, run `MONITOROS_SHARE_DIR=/mnt/data/shared ./scripts/install-storage`
+(this skips the disk check).
+
+The share accepts only link-local peers (`hosts allow = fe80::/10`, checked
+by the installer with `testparm` before it is installed) and requires the
+password. Throughput is limited by Samba and the drive rather than the cable;
+the hard disk half of a Fusion Drive is slow.
+
+### Ports and security
+
+| Port | Service | Who listens | Scope |
+| --- | --- | --- | --- |
+| 5202 | Video (`MOS5K002`) | `imac5k-stream` | thunderbolt0 link-local peers only |
+| 5203 | Control: brightness, volume, mute | `monitorosd` | thunderbolt0 link-local peers only |
+| 5204 | Speaker audio (`MOSAUD02`) | `imac5k-stream` | thunderbolt0 link-local peers only |
+| 5205 | Camera (`MOSCAM01`) | `imac-camera` | thunderbolt0 link-local peers only |
+| 445 | SMB storage (optional) | `smbd` | link-local peers only, password; ufw limits it to thunderbolt0 |
+| 22 | SSH for updates from the Mac (optional) | `sshd` | link-local peers only (`AllowUsers`), key only; ufw limits it to thunderbolt0 |
+| 7575 | VirtualHere USB (optional) | `vhusbd` | all interfaces; ufw limits it to thunderbolt0 |
+
+None of these protocols are authenticated or encrypted. The monitorOS
+listeners still bind `[::]`, but accept a connection only from an IPv6
+link-local address on `thunderbolt0` (`--peer-interface thunderbolt0` in
+`monitorosd.service`, `--interface thunderbolt0` for the camera). The Mac only
+ever connects that way, so this is compatible with existing Mac installs and
+the protocol magics are unchanged. Tradeoff: this stops anything on Wi-Fi or
+Ethernet from reaching these ports, but not a device on the Thunderbolt cable
+itself; a pairing token would cover that, at the cost of a protocol change on
+both sides. On a point-to-point cable to your own Mac, the interface check is
+the proportionate choice.
+
+When ufw is active, the installer also allows these ports only on
+`thunderbolt0`. If ufw is not active, VirtualHere's port 7575 is reachable on
+every interface, since interface binding is a paid VirtualHere feature.
+
+The boot changes are unaffected: new services hang off
+`monitoros-appliance.target` only, so the normal Omarchy entry stays a clean
+recovery path.
+
+### Unverified
+
+Built and unit tested, **not yet fully confirmed with real devices**:
+
+- headphone jack detection and route switching on the patched CS8409 driver,
+  and whether headphones are one route or a separate sink;
+- whether the iMac camera exists as a V4L2 device at all (likely needs
+  `facetimehd`), its formats and frame rate, and the light behavior;
+- Bonjour discovery from the camera receiver, OBS `mpjpeg` input and OBS
+  Virtual Camera in FaceTime and Zoom;
+- `vhusbd` in the foreground under `Type=simple` (VirtualHere documents `-b`
+  with `Type=forking`), Mac client approval prompts, and the Elgato app
+  driving the Stream Deck (key images, plugins) through VirtualHere;
+- the SMB share showing up in the Finder sidebar via monitorosd's Bonjour,
+  and Samba's `fe80::/10` host rule on the real link.
 
 ## Created by
 

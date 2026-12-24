@@ -145,6 +145,24 @@ sudo loginctl enable-linger "$USER"
 sudo install -d -m755 /etc/monitoros
 printf 'XDG_RUNTIME_DIR=/run/user/%s\nPIPEWIRE_REMOTE=pipewire-0\n' "$(id -u)" |
     sudo tee /etc/monitoros/audio.env >/dev/null
+# Sink selection is user-owned: create the template once, never overwrite it.
+if ! sudo test -e /etc/monitoros/audio-output.env; then
+    sudo tee /etc/monitoros/audio-output.env >/dev/null <<'AUDIO_OUTPUT'
+# monitorOS audio output (read by monitorosd.service at start).
+# Leave everything empty to play to the PipeWire default sink. WirePlumber then
+# switches between the Speaker and Headphones routes on jack detection, and
+# Mac volume/mute follow the active route.
+#
+# Pin a sink by PipeWire node.name (list them with: wpctl status -n):
+MONITOROS_AUDIO_SINK=
+# Only if the headphone jack appears as a SEPARATE sink: its node.name.
+# monitorosd then reads the ALSA "Headphone Jack" control on this card and
+# uses this sink while headphones are plugged in.
+MONITOROS_HEADPHONE_SINK=
+MONITOROS_HEADPHONE_JACK_CARD=0
+# Apply changes with: sudo systemctl restart monitorosd.service
+AUDIO_OUTPUT
+fi
 
 # The exact kernel headers matter for both the 5K amdgpu build and CS8409 DKMS.
 # Current Omarchy ships linux-omarchy-headers and even has a migration repairing
@@ -280,6 +298,55 @@ if ! fivek_ready || ! audio_ready; then
     fi
     git -C "$PATCH_DIR" checkout --detach --force "$PATCH_PIN" >/dev/null
     git -C "$PATCH_DIR" clean -fdq
+
+    # The pinned 5K patcher applies every .patch in linux-omarchy's PKGBUILD
+    # source list. Newer omarchy-pkgs revisions also list ipu7-*.patch, which
+    # patch the out-of-tree Intel camera driver rather than the kernel (the
+    # PKGBUILD skips them too) and abort the build on an AMD iMac. Skip them.
+    python3 - "$PATCH_DIR/scripts/patch-imac5k-amdgpu.sh" <<'PY_IPU7'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+old = "s/[[:space:]]//g' |"
+assert s.count(old) == 1, "patch-imac5k-amdgpu.sh changed upstream; update the ipu7 filter"
+p.write_text(s.replace(old, old + " grep -v '^ipu7-' |", 1))
+PY_IPU7
+
+    # Kernel 7.2.x has one more line (stream_update_needed = true;) than the
+    # patch's context expects in amdgpu_dm_commit_planes, so one hunk of the
+    # stitch-layer patch fails. Add that line to the hunk's context (re-port).
+    python3 - "$PATCH_DIR/patches/imac5k-stitch-layer-7.x.patch" <<'PY_LAYER'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+old_hdr = "@@ -10511,12 +11450,28 @@"
+old = ("\t\t\t\t&acrtc_state->stream->cursor_position;\n"
+       "+\n"
+       "+\t\t/* apple5k: disable the native peer cursor too on this transition. */\n"
+       "+\t\tamdgpu_dm_tiled_program_peer_cursor(acrtc_state->stream_peer,\n"
+       "+\t\t\t\t\t\t      NULL, &cursor_position);\n"
+       " \t}\n")
+new = old.replace(" \t}\n", " \t\tstream_update_needed = true;\n \t}\n")
+assert s.count(old_hdr) == 1 and s.count(old) == 1, "stitch-layer patch changed upstream; re-port by hand"
+p.write_text(s.replace(old, new, 1).replace(old_hdr, "@@ -10511,13 +11450,29 @@", 1))
+PY_LAYER
+
+    # linux-omarchy 7.2.15 already carries the VCE 3 ring align_mask fix
+    # (align_mask = 0x1f in vce_v3_0.c), so that backport reports "previously
+    # applied" and aborts the build. Its own header says to drop it then.
+    python3 - "$PATCH_DIR/scripts/patch-imac5k-amdgpu.sh" <<'PY_VCE3'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+s = p.read_text()
+old = ('\t"${SCRIPT_DIR}/../patches/amdgpu-vce-suspend-in-reset.patch"\n'
+       '\t"${SCRIPT_DIR}/../patches/amdgpu-vce3-ring-align-mask.patch")')
+new = '\t"${SCRIPT_DIR}/../patches/amdgpu-vce-suspend-in-reset.patch")'
+assert s.count(old) == 1, "patch-imac5k-amdgpu.sh changed upstream; update the vce3 drop"
+p.write_text(s.replace(old, new, 1))
+PY_VCE3
 
     # The upstream patcher is intentionally interactive. monitorOS is an
     # opinionated appliance installer, so make only its confirmation helper
@@ -420,6 +487,7 @@ sudo make -C "$ROOT/apps/monitoros-imac" install
 sudo systemctl daemon-reload
 sudo systemd-analyze verify \
     /usr/lib/systemd/system/monitorosd.service \
+    /usr/lib/systemd/system/monitoros-camera.service \
     /usr/lib/systemd/system/monitoros-appliance.target >/dev/null
 
 # Preserve graphical.target as the recovery behavior of the normal Omarchy boot
@@ -459,6 +527,13 @@ if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q '^Sta
     else
         say "monitorOS speaker audio firewall rule already present"
     fi
+
+    if ! sudo ufw status 2>/dev/null | grep -E '5205.*thunderbolt0|thunderbolt0.*5205' >/dev/null; then
+        say "allowing monitorOS camera on TCP/5205 over thunderbolt0"
+        sudo ufw allow in on thunderbolt0 to any port 5205 proto tcp comment 'monitorOS camera'
+    else
+        say "monitorOS camera firewall rule already present"
+    fi
 fi
 
 # Disk encryption is deliberately outside monitorOS's scope. For unattended
@@ -466,6 +541,23 @@ fi
 # itself bypasses the graphical login manager by booting directly into
 # monitoros-appliance.target.
 sudo /usr/lib/monitoros/refresh-boot-entry
+
+# Optional, proprietary, off by default: shares one iMac USB device (for
+# example a Stream Deck) with the Mac. Re-running it is safe.
+printf '\n'
+if confirm "Install the VirtualHere USB server (free tier, shares one USB device such as a Stream Deck)?" no; then
+    bash "$ROOT/scripts/install-virtualhere" ||
+        warn "VirtualHere installation failed; monitorOS itself is installed"
+else
+    say "skipping VirtualHere USB sharing"
+fi
+
+if confirm "Share iMac storage with the Mac over SMB (Finder, Thunderbolt only)?" no; then
+    bash "$ROOT/scripts/install-storage" ||
+        warn "storage sharing setup failed; monitorOS itself is installed"
+else
+    say "skipping iMac storage sharing"
+fi
 
 if (( collect_analytics )); then
     record_analytics_start
@@ -478,6 +570,7 @@ fi
 if (( was_active )); then
     say "restarting monitorOS service"
     sudo systemctl start monitorosd.service
+    sudo systemctl try-restart monitoros-camera.service
 fi
 
 say "installation complete"

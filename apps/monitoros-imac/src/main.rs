@@ -1,3 +1,4 @@
+mod audio;
 mod control;
 mod discovery;
 mod drm;
@@ -29,6 +30,8 @@ struct Options {
     device: Option<PathBuf>,
     drm_sysfs_root: PathBuf,
     video_worker: PathBuf,
+    audio: audio::AudioConfig,
+    peer_interface: Option<String>,
     self_test: bool,
     show_help: bool,
 }
@@ -43,6 +46,8 @@ impl Default for Options {
             device: None,
             drm_sysfs_root: PathBuf::from(DRM_SYSFS_ROOT),
             video_worker: PathBuf::from(DEFAULT_VIDEO_WORKER),
+            audio: audio::AudioConfig::default(),
+            peer_interface: None,
             self_test: false,
             show_help: false,
         }
@@ -80,6 +85,11 @@ impl Options {
                     index += 1;
                     options.video_worker = PathBuf::from(value(args, index, "--video-worker")?);
                 }
+                "--peer-interface" => {
+                    index += 1;
+                    options.peer_interface =
+                        Some(value(args, index, "--peer-interface")?.to_string());
+                }
                 "--drm-sysfs-root" => {
                     index += 1;
                     options.drm_sysfs_root = PathBuf::from(value(args, index, "--drm-sysfs-root")?);
@@ -96,6 +106,11 @@ impl Options {
             || options.interface.len() >= libc::IFNAMSIZ
         {
             return Err("--interface must be a Linux interface name".to_string());
+        }
+        if options.peer_interface.as_deref().is_some_and(|name| {
+            name.is_empty() || name.contains('/') || name.len() >= libc::IFNAMSIZ
+        }) {
+            return Err("--peer-interface must be a Linux interface name".to_string());
         }
         bind_port(&options.bind)?;
         bind_port(&options.control_bind)?;
@@ -149,7 +164,6 @@ fn bind_port(target: &str) -> Result<u16, String> {
         .ok_or_else(|| "listener port must be in 1...65535".to_string())
 }
 
-
 fn run_command(program: &str, args: &[&str]) -> io::Result<()> {
     let output = process::command(program).args(args).output()?;
     if output.status.success() {
@@ -178,11 +192,7 @@ fn try_load_thunderbolt_net() {
     }
 }
 
-fn spawn_video_worker(
-    options: &Options,
-    device: &Path,
-    brightness_fd: RawFd,
-) -> io::Result<Child> {
+fn spawn_video_worker(options: &Options, device: &Path, brightness_fd: RawFd) -> io::Result<Child> {
     let mut command = process::command(&options.video_worker);
     command
         .arg("--device")
@@ -191,6 +201,22 @@ fn spawn_video_worker(
         .arg(&options.bind)
         .arg("--brightness-fd")
         .arg(brightness_fd.to_string())
+        .args(
+            options
+                .audio
+                .current_sink()
+                .map(|sink| ["--audio-sink", sink])
+                .into_iter()
+                .flatten(),
+        )
+        .args(
+            options
+                .peer_interface
+                .as_deref()
+                .map(|name| ["--peer-interface", name])
+                .into_iter()
+                .flatten(),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -204,12 +230,7 @@ fn spawn_video_worker(
             if flags < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if libc::fcntl(
-                brightness_fd,
-                libc::F_SETFD,
-                flags & !libc::FD_CLOEXEC,
-            ) < 0
-            {
+            if libc::fcntl(brightness_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -219,7 +240,15 @@ fn spawn_video_worker(
     command.spawn()
 }
 
-fn run_daemon(options: Options) -> io::Result<()> {
+fn run_daemon(mut options: Options) -> io::Result<()> {
+    // A bad audio-output.env must never take the display down with it.
+    options.audio = audio::AudioConfig::from_env().unwrap_or_else(|error| {
+        eprintln!(
+            "monitorosd: ignoring audio output config: {error}; using the PipeWire default sink"
+        );
+        audio::AudioConfig::default()
+    });
+    println!("monitorosd: audio {}", audio::describe(&options.audio));
     println!(
         "monitorosd: interface={} bind={} control_bind={} backlight={} device={} worker={}",
         options.interface,
@@ -240,15 +269,15 @@ fn run_daemon(options: Options) -> io::Result<()> {
     let control_server = control::ControlServer::start(
         &options.control_bind,
         &options.backlight_root,
+        options.audio.clone(),
+        options.peer_interface.clone(),
     )?;
 
     let service_port = bind_port(&options.bind).map_err(io::Error::other)?;
     let _advertiser = match discovery::Advertiser::start(&options.interface, service_port) {
         Ok(advertiser) => Some(advertiser),
         Err(error) => {
-            eprintln!(
-                "warning: monitorOS Bonjour advertisement unavailable: {error}"
-            );
+            eprintln!("warning: monitorOS Bonjour advertisement unavailable: {error}");
             None
         }
     };
@@ -257,13 +286,7 @@ fn run_daemon(options: Options) -> io::Result<()> {
         options.interface
     );
     let mut worker: Option<Child> = None;
-    let result = supervise(
-        &options,
-        &signals,
-        &mut links,
-        &mut worker,
-        &control_server,
-    );
+    let result = supervise(&options, &signals, &mut links, &mut worker, &control_server);
     // Notification failures (including lost netlink events) must also close
     // any old accepted connection. This applies outside systemd as well.
     if let Err(error) = &result {
@@ -412,18 +435,12 @@ fn supervise(
             }
             if let Ok(Some(device)) = selection {
                 if let Err(error) = control_server.prepare_worker() {
-                    eprintln!(
-                        "monitorosd: failed to seed video-worker brightness: {error}"
-                    );
+                    eprintln!("monitorosd: failed to seed video-worker brightness: {error}");
                     next_worker_attempt = now + RETRY_DELAY;
                     continue;
                 }
 
-                match spawn_video_worker(
-                    options,
-                    &device.path,
-                    control_server.output_fd(),
-                ) {
+                match spawn_video_worker(options, &device.path, control_server.output_fd()) {
                     Ok(child) => {
                         worker_starts = worker_starts.saturating_add(1);
                         println!(
@@ -516,6 +533,18 @@ fn self_test() -> Result<(), String> {
         return Err("explicit device override must bypass discovery".to_string());
     }
 
+    let audio_config = audio::AudioConfig {
+        sink: Some("speaker".to_string()),
+        headphone_sink: Some("headphones".to_string()),
+        jack_card: "0".to_string(),
+    };
+    if audio::select_sink(&audio_config, Some(true)) != Some("headphones")
+        || audio::select_sink(&audio_config, Some(false)) != Some("speaker")
+        || audio::select_sink(&audio::AudioConfig::default(), Some(true)).is_some()
+    {
+        return Err("audio sink selection must follow the headphone jack".to_string());
+    }
+
     println!("monitorosd self-test passed");
     Ok(())
 }
@@ -527,6 +556,7 @@ fn usage() {
         control::DEFAULT_BACKLIGHT_ROOT
     );
     println!("  --drm-sysfs-root PATH discovery fixture/debug root (default: {DRM_SYSFS_ROOT})");
+    println!("  --peer-interface NAME accept video/control/audio clients only from IPv6 link-local peers on NAME (default: any)");
 }
 
 fn main() -> ExitCode {
@@ -567,6 +597,16 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_interface_is_optional_and_validated() {
+        assert_eq!(Options::parse_from(&[]).unwrap().peer_interface, None);
+        let options =
+            Options::parse_from(&["--peer-interface".into(), "thunderbolt0".into()]).unwrap();
+        assert_eq!(options.peer_interface.as_deref(), Some("thunderbolt0"));
+        assert!(Options::parse_from(&["--peer-interface".into(), "a/b".into()]).is_err());
+        assert!(Options::parse_from(&["--peer-interface".into(), String::new()]).is_err());
+    }
 
     #[test]
     fn options_reject_interface_paths() {

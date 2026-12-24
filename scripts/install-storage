@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Shares a folder on the iMac's internal drive with the Mac over SMB.
+# monitorosd advertises it over Bonjour on thunderbolt0, so it appears in
+# the Finder sidebar. Safe to re-run.
+set -euo pipefail
+
+SHARE_DIR="${MONITOROS_SHARE_DIR:-/srv/imac-storage}"
+SHARE_NAME=iMac
+CONF=/etc/samba/monitoros.conf      # also the marker monitorosd checks
+MAIN_CONF=/etc/samba/smb.conf
+MANAGED='# managed by monitorOS install-storage'
+
+say()  { printf '\033[1;35mmonitorOS\033[0m  %s\n' "$*"; }
+die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Whole internal disks Linux does not use: nothing mounted from them (root,
+# /boot and swap all count) and no member of a mounted filesystem, such as a
+# second btrfs device. On a Fusion Drive iMac this finds the half (SSD or
+# hard disk) that Omarchy was not installed on.
+list_spare_disks() {
+    local name type rm tran mounted_uuids
+    mounted_uuids="$(findmnt -rno UUID | grep . || true)"
+    lsblk -dnpro NAME,TYPE,RM,TRAN | while read -r name type rm tran; do
+        [[ $type == disk && $rm == 0 && $tran != usb && $name != /dev/zram* ]] || continue
+        lsblk -nro MOUNTPOINT "$name" | grep -q . && continue
+        if [[ -n $mounted_uuids ]] && lsblk -nro UUID "$name" | grep -Fxq "$mounted_uuids"; then
+            continue
+        fi
+        printf '%s\n' "$name"
+    done
+}
+
+# Erase $1, make one ext4 partition and mount it at $SHARE_DIR from fstab.
+# nofail plus a short device timeout: a dead disk never blocks the
+# unattended boot, the share just shows the empty folder underneath.
+use_spare_disk() {
+    local disk=$1 answer part uuid
+    say "found an internal disk Linux is not using: $disk"
+    lsblk -o NAME,SIZE,ROTA,FSTYPE,LABEL,MODEL "$disk"
+    printf '\n  ROTA 1 is a hard disk, ROTA 0 an SSD. On a Fusion Drive iMac this is\n'
+    printf '  the half Omarchy was not installed on. Using it ERASES everything on it.\n\n'
+    read -r -p "Type $disk to erase it and use it for iMac storage, or press Enter to skip: " answer
+    [[ $answer == "$disk" ]] || { say "leaving $disk alone"; return 1; }
+    if grep -Eq "^[^#]*[[:space:]]${SHARE_DIR}[[:space:]]" /etc/fstab; then
+        die "/etc/fstab already has an entry for $SHARE_DIR; remove it and re-run"
+    fi
+    lsblk -nrpo NAME "$disk" | tac | xargs sudo wipefs -aq
+    printf 'label: gpt\n,,L\n' | sudo sfdisk --quiet "$disk"
+    sudo udevadm settle
+    part="$(lsblk -nrpo NAME "$disk" | sed -n 2p)"
+    [[ -n $part ]] || die "no partition appeared on $disk"
+    sudo mkfs.ext4 -q -F -L imac-storage "$part"
+    uuid="$(sudo blkid -s UUID -o value "$part")"
+    [[ -n $uuid ]] || die "no filesystem UUID on $part"
+    sudo install -d -m 0755 "$SHARE_DIR"
+    printf '%s\nUUID=%s %s ext4 defaults,nofail,x-systemd.device-timeout=10s 0 2\n' \
+        "$MANAGED" "$uuid" "$SHARE_DIR" | sudo tee -a /etc/fstab >/dev/null
+    sudo systemctl daemon-reload
+    sudo mount "$SHARE_DIR"
+}
+
+# Sourced by scripts/tests/install-storage.sh for the functions above.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
+[[ ${EUID} -ne 0 ]] || die "run install-storage as your normal user; it will use sudo when needed"
+command -v pacman >/dev/null || die "pacman is required"
+[[ "$SHARE_DIR" == /* && "$SHARE_DIR" != / ]] || die "MONITOROS_SHARE_DIR must be an absolute path other than /"
+[[ "$SHARE_DIR" != *[[:space:]]* ]] || die "MONITOROS_SHARE_DIR must not contain spaces"
+
+sudo -v
+say "installing Samba"
+sudo pacman -S --needed --noconfirm samba e2fsprogs
+
+# Only when the share folder was not chosen by hand and is not mounted yet.
+if [[ -z ${MONITOROS_SHARE_DIR:-} ]] && ! mountpoint -q "$SHARE_DIR"; then
+    for disk in $(list_spare_disks); do
+        use_spare_disk "$disk" && break
+    done
+fi
+
+if sudo test -e "$MAIN_CONF" && [[ "$(sudo head -n1 "$MAIN_CONF")" != "$MANAGED" ]]; then
+    die "$MAIN_CONF already exists and is not managed by monitorOS; add 'include = $CONF' to it yourself, or move it away and re-run"
+fi
+
+say "sharing $SHARE_DIR as '$SHARE_NAME'"
+sudo install -d -o "$USER" -g "$(id -gn)" -m 0755 "$SHARE_DIR"
+
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/monitoros-storage.XXXXXX")"
+trap 'rm -rf "$workdir"' EXIT
+printf '%s\ninclude = %s\n' "$MANAGED" "$CONF" > "$workdir/smb.conf"
+cat > "$workdir/monitoros.conf" <<CONF_EOF
+$MANAGED
+[global]
+    server role = standalone server
+    map to guest = never
+    # Link-local peers only (the Mac over Thunderbolt); loopback is always allowed.
+    hosts allow = fe80::/10
+    smb ports = 445
+    disable netbios = yes
+    # monitorosd publishes _smb._tcp itself.
+    multicast dns register = no
+    load printers = no
+    printcap name = /dev/null
+    disable spoolss = yes
+    # macOS compatibility (Samba wiki). Must stay global: per-share vfs
+    # objects would replace, not extend, these.
+    vfs objects = catia fruit streams_xattr
+    fruit:metadata = stream
+    fruit:model = MacSamba
+    fruit:veto_appledouble = no
+    fruit:nfs_aces = no
+    fruit:wipe_intentionally_left_blank_rfork = yes
+    fruit:delete_empty_adfiles = yes
+    fruit:copyfile = yes
+
+[$SHARE_NAME]
+    path = $SHARE_DIR
+    valid users = $USER
+    read only = no
+    browseable = yes
+CONF_EOF
+
+# Validate before installing: syntax, and that a link-local Mac is allowed
+# while a LAN address is not.
+testparm -s "$workdir/monitoros.conf" >/dev/null 2>&1 || die "generated Samba config failed testparm"
+allow="$(testparm -s "$workdir/monitoros.conf" mac fe80::1 2>&1 || true)"
+deny="$(testparm -s "$workdir/monitoros.conf" lan 192.168.1.10 2>&1 || true)"
+[[ "$allow" == *"Allow connection from mac"* && "$deny" != *"Allow connection from lan"* ]] ||
+    die "Samba 'hosts allow = fe80::/10' did not behave as expected; not installing"
+
+sudo install -m644 "$workdir/monitoros.conf" "$CONF"
+sudo install -m644 "$workdir/smb.conf" "$MAIN_CONF"
+
+if ! sudo pdbedit -L 2>/dev/null | cut -d: -f1 | grep -Fxq "$USER"; then
+    say "set the password the Mac will use to connect as '$USER'"
+    sudo smbpasswd -a "$USER"
+fi
+
+sudo systemctl enable smb.service >/dev/null
+sudo systemctl restart smb.service
+
+if command -v ufw >/dev/null 2>&1 && sudo ufw status 2>/dev/null | grep -q '^Status: active'; then
+    if ! sudo ufw status 2>/dev/null | grep -E '445.*thunderbolt0|thunderbolt0.*445' >/dev/null; then
+        say "allowing SMB on TCP/445 over thunderbolt0"
+        sudo ufw allow in on thunderbolt0 to any port 445 proto tcp comment 'monitorOS storage'
+    else
+        say "SMB firewall rule already present"
+    fi
+fi
+
+# monitorosd checks for $CONF at start to advertise the share.
+if systemctl is-active --quiet monitorosd.service; then
+    sudo systemctl restart monitorosd.service
+fi
+
+cat <<DONE
+
+  iMac storage ready: $SHARE_DIR ($(df -h --output=avail "$SHARE_DIR" | tail -1 | tr -d ' ') free)
+
+  On the Mac: Finder sidebar, Network (or Locations), "monitorOS iMac",
+  Connect As, user "$USER" with the Samba password, tick "Remember".
+  The share is reachable only over the Thunderbolt cable.
+  To keep it mounted: drag the share into System Settings, General,
+  Login Items.
+
+DONE

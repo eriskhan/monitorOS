@@ -794,7 +794,7 @@ final class MonitorOSAudioRelay: @unchecked Sendable {
             )
             guard block.ptsNanos == 123_456_789,
                   block.frameCount == 1,
-                  block.pcm == [0x00, 0x20, 0x00, 0xe0],
+                  block.pcm == [0xff, 0x7f, 0x01, 0x80],
                   header.count == monitorOSAudioNetworkHeaderSize,
                   Array(header[..<8]) == monitorOSAudioMagic else {
                 return false

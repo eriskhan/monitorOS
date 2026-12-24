@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Update monitorOS on the iMac: pull this repository, then re-run the installer
+# (it handles the update path and rebuilds the 5K patch for a new kernel).
+# Also run from the Mac as "monitoros-update" over SSH (scripts/install-ssh).
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+git pull --ff-only
+./scripts/install-imac "$@"
+
+# Arch removes the running kernel's modules when it installs a new one.
+if [[ ! -d /usr/lib/modules/$(uname -r) ]]; then
+    read -r -p "New kernel installed. Reboot the iMac now? [y/N] " answer
+    if [[ $answer == [yY]* ]]; then sudo systemctl reboot; fi
+fi
