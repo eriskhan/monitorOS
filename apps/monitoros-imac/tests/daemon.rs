@@ -151,6 +151,8 @@ fn real_link_events_recycle_sessions_in_an_isolated_network_namespace() {
             && ipv4.trim().is_empty()
     }
 
+    // A new namespace starts with loopback down, and control binds to [::1].
+    ip(&["link", "set", "lo", "up"]);
     let mut daemon = Daemon::with_interface("m0tb", false);
     daemon.until(|daemon| daemon.started().len() == 1);
     ip(&["link", "add", "m0tb", "type", "dummy"]);
