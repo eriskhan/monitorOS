@@ -48,6 +48,7 @@
 #define DAMAGE_HISTORY_SLOTS 8u
 #define REDRAW_MAX_RECTS (FRAME_MAX_RECTS * DAMAGE_HISTORY_SLOTS)
 #define VIDEO_AUDIO_DROP_LATE_MS 25.0
+#define BACKLOG_DROP_FRAMES 3u
 #define BRIGHTNESS_FINE_STEPS 64u
 #define BRIGHTNESS_SOFTWARE_FLOOR_UNIT 13u
 
@@ -309,6 +310,21 @@ static double audio_video_delta_ms(
     }
     return (double)((int64_t)frame_pts_nanos - (int64_t)audio_pts_nanos) /
            1000000.0;
+}
+
+/*
+ * With 60 fps in and 60 Hz out, a queued frame never drains by itself and adds
+ * a refresh of lag to everything after it. True once a newer frame has been
+ * waiting for BACKLOG_DROP_FRAMES frames in a row; shorter runs are jitter.
+ */
+static bool backlog_persists(bool newer_ready, unsigned *streak)
+{
+    *streak = newer_ready ? *streak + 1u : 0u;
+    if (*streak < BACKLOG_DROP_FRAMES) {
+        return false;
+    }
+    *streak = 0u;
+    return true;
 }
 
 static bool copy_sysfs_value(const char *from, const char *to)
@@ -1875,7 +1891,7 @@ static void print_metrics(const struct stream_metrics *metrics,
            (unsigned long long)metrics->frames);
     printf("receiver max queued updates: %zu\n",
            mailbox->max_ready_count);
-    printf("A/V sync catch-up drops: %llu\n",
+    printf("catch-up drops: %llu\n",
            (unsigned long long)metrics->sync_drops);
     printf("presentation skipped frame IDs: %llu\n",
            (unsigned long long)metrics->presentation_skips);
@@ -1958,6 +1974,21 @@ static int self_test(void)
                           service, sizeof(service)) == 0) {
         fputs("self-test failed: bind target parsing\n", stderr);
         return 1;
+    }
+
+    unsigned streak = 0u;
+    for (unsigned i = 0; i < 12u; ++i) {
+        if (backlog_persists(i % 3u != 0u, &streak)) {
+            fputs("self-test failed: jitter treated as backlog\n", stderr);
+            return 1;
+        }
+    }
+    streak = 0u;
+    for (unsigned i = 1; i <= 6u; ++i) {
+        if (backlog_persists(true, &streak) != (i % BACKLOG_DROP_FRAMES == 0u)) {
+            fputs("self-test failed: backlog not drained\n", stderr);
+            return 1;
+        }
     }
 
     if (!extension_list_contains("EGL_KHR_a EGL_EXT_buffer_age", "EGL_EXT_buffer_age") ||
@@ -2238,6 +2269,7 @@ int main(int argc, char **argv)
     }
     receiver_started = true;
 
+    unsigned backlog_streak = 0u;
     while (!stop_requested) {
         struct frame_slot *slot = frame_mailbox_acquire_next(&frame_mailbox);
         if (slot == NULL) {
@@ -2283,9 +2315,11 @@ int main(int argc, char **argv)
 
         const double audio_sync_ms =
             audio_video_delta_ms(audio_sink, slot->header.pts_nanos);
+        const bool newer_ready = frame_mailbox_has_ready(&frame_mailbox);
+        const bool backlog = backlog_persists(newer_ready, &backlog_streak);
         const bool drop_late_frame =
-            audio_sync_ms < -VIDEO_AUDIO_DROP_LATE_MS &&
-            frame_mailbox_has_ready(&frame_mailbox);
+            backlog ||
+            (newer_ready && audio_sync_ms < -VIDEO_AUDIO_DROP_LATE_MS);
 
         double render_ms = 0.0;
         const int present_result =
